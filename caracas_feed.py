@@ -18,8 +18,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DB, CSV_OUT, HTML_OUT = HERE/"caracas.db", HERE/"caracas_listings.csv", HERE/"caracas_listings.html"
 AGENT = "CaracasFeed"
-UA = AGENT + "/1.5 (personal property search; low rate)"
+UA = AGENT + "/1.6 (personal property search; low rate)"
 RAH, C21, RMX = "https://rentahouse.com.ve", "https://www.century21.com.ve", "https://www.remax.com.ve"
+WASI = {"MLS Caracas": "https://mlscaracas.com", "Inmuebles.com.ve": "https://inmuebles.com.ve"}  # same website system
 STOP, LOCK = threading.Event(), threading.RLock()
 TODAY = dt.date.today()
 
@@ -154,18 +155,36 @@ def c21_detail(page):
     return d
 
 
-# RE/MAX shows no dates, but numbers listings in order, about 120 a day. These known
-# points (number, date) turn a listing's number into an approximate date.
-RMX_DATES = [(299452, "2025-09-22"), (312020, "2026-01-02"), (344185, "2026-09-21"), (355255, "2026-12-24")]
+# These sites show no dates, but number their listings in order. Known points
+# (number, date), read from photo dates, turn a listing's number into an approximate date.
+POINTS = {
+    "RE/MAX": [(299452, "2025-09-22"), (312020, "2026-01-02"), (344185, "2026-09-21"), (355255, "2026-12-24")],
+    "Wasi": [(1627946, "2019-10-23"), (2346281, "2020-03-02"), (2751774, "2020-08-10"), (4131763, "2021-07-01"),
+             (5173316, "2022-05-21"), (6554847, "2023-05-02"), (7298058, "2024-02-23"), (8245549, "2024-11-09"),
+             (8414377, "2025-01-21"), (9286472, "2025-07-02"), (9734321, "2026-01-22"), (9942363, "2026-04-22"),
+             (10167921, "2026-07-15"), (10377167, "2026-09-06"), (10491010, "2026-10-14"), (10624324, "2026-12-01"),
+             (10663443, "2026-12-22")]}
 
-def remax_date(code):
+def number_date(code, series, newest=0):
+    """newest: highest number on the site today, which keeps the estimate true as time passes."""
+    code = int(code)
     if code < 10000: return {}
-    pts = [(n, dt.date.fromisoformat(d).toordinal()) for n, d in RMX_DATES]
-    if code < pts[0][0]: return dict(listed=RMX_DATES[0][1], basis="first listed before Sept 2025 (minimum)")
+    pts = [(n, dt.date.fromisoformat(d).toordinal()) for n, d in POINTS[series]]
+    if code < pts[0][0]:
+        first = dt.date.fromordinal(pts[0][1])
+        return dict(listed=first.isoformat(), basis=f"first listed before {first:%b %Y} (minimum)")
+    if newest > pts[-1][0] and TODAY.toordinal() > pts[-1][1]: pts.append((newest, TODAY.toordinal()))
     for (a, x), (b, y) in zip(pts, pts[1:]):
         if code <= b: break
     day = min(round(x + (code-a)*(y-x)/(b-a)), TODAY.toordinal())
     return dict(listed=dt.date.fromordinal(day).isoformat(), basis="listing number (estimate)")
+
+def redate(db, src, series, newest):
+    """After a scan, refine the dates of listings newer than the last known point."""
+    for r in db.execute("SELECT code, first_seen FROM listing WHERE source=? AND CAST(code AS INTEGER)>?", (src, POINTS[series][-1][0])).fetchall():
+        day = min(number_date(r["code"], series, newest)["listed"], r["first_seen"])
+        db.execute("UPDATE listing SET listed=? WHERE source=? AND code=?", (day, src, r["code"]))
+    db.commit()
 
 def in_caracas(lat, lon):
     """RE/MAX results are nationwide. Leaves out La Guaira, San Antonio, Los Teques and Guarenas."""
@@ -194,8 +213,44 @@ def remax_page(page):
         rows[code] = dict(url=RMX + i["url"], op=(i.get("operacion") or "").lower(), type=i.get("tipoInmueble"),
             zone=(i.get("urbanizacion") or "").strip() or None, price=n(i.get("precio")), area=n(i.get("areaConstruccion")),
             land=n(i.get("areaTerreno")), beds=n(i.get("nroHabitaciones")), baths=n(i.get("nroBanios")),
-            parking=n(i.get("nroEstacionamientos")), lat=float(i["latitud"]), lon=float(i["longitud"]), **remax_date(int(code)))
+            parking=n(i.get("nroEstacionamientos")), lat=float(i["latitud"]), lon=float(i["longitud"]), **number_date(code, "RE/MAX"))
     return total, ids, rows
+
+
+def wasi_page(page, base):
+    ids, rows = set(), {}
+    for part in re.split(r'<div class="item">', page)[1:]:
+        m = re.search(r'<h2[^>]*>\s*<a href="([^"]*/(\d{5,}))"', part)
+        if not m: continue
+        code = m[2]; ids.add(code)
+        where = re.search(r'class="location">(.*?)</span>', part, re.S)
+        if not where or not re.match(r"(En:\s*)?Caracas\b", text(where[1])): continue
+        path = re.sub(r"^https?://[^/]+", "", html.unescape(m[1]))
+        tags = [text(t) for t in re.findall(r'<span class="tag\d">(.*?)</span>', part, re.S)]
+        op = "alquiler" if "alquiler" in " ".join(tags[1:]).lower() and "venta" not in " ".join(tags[1:]).lower() else "venta"
+        inf = {}
+        for v, k in re.findall(r'<span class="cant">\s*([\d.,]+)\s*</span>(.*?)</div>', part, re.S):
+            try: inf[norm(text(k))[:4]] = float(v.replace(",", "")) or None
+            except ValueError: pass
+        price = None
+        for p in re.findall(r'<p class="price">(.*?)</p>', part, re.S):
+            q = re.search(r"US\$\s*([\d,]+(?:\.\d+)?)", text(p))
+            if q and (price is None or op in text(p).lower()): price = float(q[1].replace(",", "")) or None
+        z = re.search(r"-(?:venta|alquiler|permuta)[a-z-]*?-(.+)-caracas/\d+$", path)
+        rows[code] = dict(url=base + path, op=op, type=tags[0] if tags else None, zone=z[1].replace("-", " ").title() if z else None,
+                          price=price, area=inf.get("area"), beds=inf.get("habi"), baths=inf.get("bano"), **number_date(code, "Wasi"))
+    return ids, rows
+
+def wasi_detail(page):
+    f = {text(k).rstrip(": ").lower(): text(v) for k, v in re.findall(r"<li[^>]*>\s*<strong>(.*?)</strong>(.*?)</li>", page, re.S)}
+    if "código" not in f: return None
+    def n(k):
+        m = re.search(r"[\d,]+(?:\.\d+)?", f.get(k, ""))
+        return float(m[0].replace(",", "") or 0) or None if m and m[0].strip(",") else None
+    d = dict(zone=f.get("urbanización") or None, area=n("área construida"), land=n("área terreno"), parking=n("estacionamientos"))
+    g = [re.search(r"var %s\s*=\s*'([-\d.]+)'" % k, page) for k in ("latitude", "longitude")]
+    if all(g): d.update(place(g[0][1], g[1][1]))
+    return d
 
 
 # ---------- storage ----------
@@ -296,13 +351,13 @@ def collect_rah(db, deadline, refresh):
 
 
 def collect_remax(db, deadline):
-    src = "RE/MAX"; print(src); site = Site(RMX, 2, deadline); seen, complete = set(), True
+    src = "RE/MAX"; print(src); site = Site(RMX, 2, deadline); seen, complete, newest = set(), True, 0
     for op in ("venta", "alquiler"):
         page, got, total = 1, set(), 1
         while len(got) < total and page <= 700:
             total, ids, rows = remax_page(site.get(f"{RMX}/inmuebles/{op}?ubi=Caracas&page={page}"))
             if not ids: break
-            got |= ids; seen |= set(rows)
+            got |= ids; seen |= set(rows); newest = max([newest] + [int(x) for x in ids])
             for code, d in rows.items(): save(db, src, code, d)
             db.commit()
             if page % 25 == 0:
@@ -310,18 +365,46 @@ def collect_remax(db, deadline):
                 export(db, quiet=True); show()
             page += 1
         if not got or len(got) < 0.95 * total: complete = False
+    redate(db, src, "RE/MAX", newest)
     if complete: finish_scan(db, src, seen)
     else: print("  RE/MAX: scan was partial, not marking anything as removed")
     db.execute("UPDATE listing SET checked=?, ver=2 WHERE source=?", (TODAY.isoformat(), src)); db.commit()
     print(f"  RE/MAX: finished, {len(seen)} in Caracas"); export(db, quiet=True)
 
 
+def collect_wasi(db, deadline):
+    sites = {}
+    for src, base in WASI.items():
+        try:
+            print(src); site = sites[src] = Site(base, 3, deadline); seen, got, page, newest = set(), set(), 1, 0
+            known = {r[0] for r in db.execute("SELECT code FROM listing WHERE source=?", (src,))}
+            others = {r[0] for r in db.execute("SELECT code FROM listing WHERE source<>? AND source IN (%s) AND removed IS NULL" % ",".join("?"*len(WASI)), (src, *WASI))}
+            while page <= 900:
+                ids, rows = wasi_page(site.get(f"{base}/search?order_by=created_at&order=desc&page={page}&for_sale=0&for_rent=0&for_temporary_rent=0&for_transfer=0&lax_business_type=1"), base)
+                if not ids - got: break
+                got |= ids; newest = max([newest] + [int(x) for x in ids])
+                for code, d in rows.items():
+                    if code in others: continue  # the very same listing, already taken from the sister site
+                    seen.add(code); save(db, src, code, {k: v for k, v in d.items() if k not in ("zone", "area") or code not in known})
+                db.commit()
+                if page % 25 == 0: print(f"  {src}: {page} pages read, {len(seen)} in Caracas so far", flush=True); export(db, quiet=True)
+                page += 1
+            redate(db, src, "Wasi", newest); finish_scan(db, src, seen); db.commit(); export(db, quiet=True)
+            print(f"  {src}: list finished, {len(seen)} in Caracas")
+        except (Blocked, urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            db.commit(); sites.pop(src, None); print(f"  {src} stopped:", e)
+    for src, site in sites.items():
+        todo = db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND checked IS NULL ORDER BY CAST(code AS INTEGER) DESC", (src,)).fetchall()
+        details(db, site, src, todo, wasi_detail)
+
+
 # ---------- output ----------
 def kind(t):
     """One set of type names across agencies."""
     n = norm(t)
-    for keys, name in ((("galp",), "Galpón"), (("apart",), "Apartamento"), (("casa", "townhouse", "quinta"), "Casa"), (("oficina",), "Oficina"),
-                       (("local", "comercial"), "Comercial"), (("terreno", "parcela"), "Terreno"), (("negocio", "fondo"), "Negocio"), (("anexo",), "Anexo")):
+    if n == "ph": return "Apartamento"
+    for keys, name in ((("galp",), "Galpón"), (("apart", "penthouse"), "Apartamento"), (("casa", "townhouse", "quinta"), "Casa"), (("oficina",), "Oficina"),
+                       (("terreno", "parcela", "lote"), "Terreno"), (("local", "comercial"), "Comercial"), (("negocio", "fondo"), "Negocio"), (("anexo",), "Anexo")):
         if any(k in n for k in keys): return name
     return t
 
@@ -338,7 +421,7 @@ def rows_for_export(db):
     for r in db.execute("SELECT * FROM listing"):
         start = r["listed"] or r["first_seen"]
         end = dt.date.fromisoformat(r["removed"]) if r["removed"] else TODAY
-        size = r["land"] if (r["type"] or "").lower().startswith("terreno") and r["land"] else r["area"] or r["land"]
+        size = r["land"] if kind(r["type"]) == "Terreno" and r["land"] else r["area"] or r["land"]
         h = hist.get((r["source"], r["code"]), [])
         o = dict(source=r["source"], code=r["code"], op="Sale" if r["op"] == "venta" else "Rent", type=kind(r["type"]), zone=r["zone"],
                  price=r["price"], area=size, ppm=round(r["price"]/size, 1) if r["price"] and size else None,
@@ -346,17 +429,18 @@ def rows_for_export(db):
                  days=max(0, (end-dt.date.fromisoformat(start)).days),
                  basis=r["basis"] or "first seen by this feed (minimum)", first_seen=r["first_seen"],
                  change=round(100*(h[-1]/h[0]-1), 1) if len(h) > 1 and h[0] else None,
-                 status="Removed" if r["removed"] else "Active", dup=None, url=r["url"])
+                 status="Removed" if r["removed"] else "Active", dup=None, repeat=None, url=r["url"])
         lat, lon = (r["lat"], r["lon"]) if r["lat"] is not None else centre.get(norm(r["zone"]), (None, None))
         o.update(lat=lat, lon=lon, position=None if lat is None else "listing" if r["lat"] is not None else "zone centre (approximate)")
         out.append(o)
         if o["price"] and size and not r["removed"]:
-            groups.setdefault((o["op"], o["price"], round(size), o["beds"], o["baths"]), []).append(o)
+            groups.setdefault((o["op"], o["type"], o["price"], round(size)), []).append(o)
     n = 0
     for g in groups.values():
         if len(g) > 1:
             n += 1
             for o in g: o["dup"] = n
+            for o in sorted(g, key=lambda o: -o["days"])[1:]: o["repeat"] = 1  # keep the one listed longest
     return out
 
 opened = True  # main() turns this off so the page opens once per run
@@ -372,7 +456,12 @@ def show():
 def export(db, quiet=False):
     with LOCK: _export(db, quiet)
 
+last_export = 0.0
+
 def _export(db, quiet):
+    global last_export
+    if quiet and time.time() - last_export < 60: return  # several sites report progress at once
+    last_export = time.time()
     rows = rows_for_export(db)
     if not rows: print("Nothing collected yet."); return
     with open(CSV_OUT, "w", newline="", encoding="utf-8-sig") as f:
@@ -409,7 +498,7 @@ summary{cursor:pointer;margin-bottom:10px;font-weight:600}.ph{display:none!impor
 #w{border:0;max-height:none;overflow:visible}thead{display:none}table,tbody{display:block}tr{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;border-bottom:1px solid var(--l);padding:12px 0}
 td{padding:0;border:0;white-space:normal;text-align:left!important}td::before{content:attr(data-l)" ";color:var(--m);font-size:12px}td.e{display:none}td[data-k=price]{grid-column:1/-1;order:-1;font-size:18px;font-weight:600}td[data-k=price]::before{content:"$"!important;font-size:18px;color:inherit}td[data-k=zone]{grid-column:1/-1;order:-1}td[data-k=code] a{display:inline-block;padding:6px 0}}
 </style><h1>Caracas listings</h1><p>Updated __DATE__. <b id="c"></b> Days marked ~ are estimates from photos, list dates or listing numbers; ≥ means the feed only knows when it first saw the listing.</p>
-<details id="fd" open><summary>Filters</summary><div id="f" class="f"></div></details><div class="f"><label>Color map by<select id="by"><option value="ppm">USD / m²</option><option value="days">Days on market</option><option value="price">Price</option></select></label><label class="ph">Sort list by<select id="sb"></select></label><button id="sd" class="ph">Reverse order</button><label class="k"><input type="checkbox" id="in"> Table shows only the map area</label><button id="z">Fit map to results</button></div>
+<details id="fd" open><summary>Filters</summary><div id="f" class="f"></div></details><div class="f"><label>Color map by<select id="by"><option value="ppm">USD / m²</option><option value="days">Days on market</option><option value="price">Price</option></select></label><label class="ph">Sort list by<select id="sb"></select></label><button id="sd" class="ph">Reverse order</button><label class="k"><input type="checkbox" id="in"> Table shows only the map area</label><label class="k"><input type="checkbox" id="nd"> Hide possible duplicates</label><button id="z">Fit map to results</button></div>
 <div id="map"></div><div id="lg"></div>
 <div id="w"><table><thead><tr id="h"></tr></thead><tbody id="b"></tbody></table></div>
 <div id="p"><button id="prev">Previous</button><span id="pg"></span><button id="next">Next</button></div>
@@ -425,7 +514,7 @@ C.forEach(([k,l,n])=>{const t=el("th"),b=el("button");if(n)t.className="n";b.onc
 const norm=s=>(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
 let R=[];
 function draw(){const v=k=>F[k].value,lo=(k,x)=>v(k)===""||(x!=null&&x>=+v(k)),hi=(k,x)=>v(k)===""||(x!=null&&x<=+v(k)),z=norm(v("zone"));
-R=D.filter(r=>["op","type","source","status"].every(k=>v(k)=="All"||r[k]==v(k))&&norm(r.zone).includes(z)&&lo("pmin",r.price)&&hi("pmax",r.price)&&lo("amin",r.area)&&hi("amax",r.area)&&lo("dmin",r.days)&&hi("dmax",r.days)&&lo("beds",r.beds));
+R=D.filter(r=>["op","type","source","status"].every(k=>v(k)=="All"||r[k]==v(k))&&norm(r.zone).includes(z)&&!(r.repeat&&$("nd").checked)&&lo("pmin",r.price)&&hi("pmax",r.price)&&lo("amin",r.area)&&hi("amax",r.area)&&lo("dmin",r.days)&&hi("dmax",r.days)&&lo("beds",r.beds));
 points();table()}
 function table(){let T=R;if($("in").checked&&map){const b=map.getBounds();T=R.filter(r=>r.lat!=null&&b.contains([r.lon,r.lat]))}
 T=[...T].sort((a,b)=>{const x=a[S],y=b[S];if(x==null)return y==null?0:1;if(y==null)return -1;return A*(typeof x=="number"?x-y:x.localeCompare(y,"es"))});
@@ -462,7 +551,7 @@ for(const l of ["pt","cl"]){map.on("mouseenter",l,()=>map.getCanvas().style.curs
 ready=true;points();fit()});
 map.on("moveend",()=>{if($("in").checked){P=0;table()}});
 }catch(e){map=null;$("map").style.cssText="height:auto;min-height:0;padding:14px";$("map").textContent="The map needs an internet connection and WebGL. The table below still works."}
-$("by").onchange=points;$("in").onchange=()=>{P=0;table()};$("z").onclick=fit;$("prev").onclick=()=>{P--;table()};$("next").onclick=()=>{P++;table()};draw();
+$("by").onchange=points;$("in").onchange=()=>{P=0;table()};$("nd").onchange=()=>{P=0;draw()};$("z").onclick=fit;$("prev").onclick=()=>{P--;table()};$("next").onclick=()=>{P++;table()};draw();
 </script></html>"""
 
 
@@ -472,7 +561,8 @@ def check():
     for name, base, path, count in (
             ("Century 21", C21, "/v/resultados/operacion_venta", lambda p: len(c21_page(p)[2])),
             ("Rent-A-House", RAH, "/sitemap-rentahouse.com.ve-property-details.xml", lambda p: len(rah_sitemap(p))),
-            ("RE/MAX", RMX, "/inmuebles/apartamento/venta?ubi=Caracas&latitud=10.4828&longitud=-66.9465", lambda p: len(remax_page(p)[2]))):
+            ("RE/MAX", RMX, "/inmuebles/apartamento/venta?ubi=Caracas&latitud=10.4828&longitud=-66.9465", lambda p: len(remax_page(p)[2])),
+            *((n, u, "/s/apartamento/ventas", lambda p: len(wasi_page(p, "")[1])) for n, u in WASI.items())):
         tried += 1
         try:
             n = count(Site(base, 3, None).get(base + path))
@@ -515,7 +605,7 @@ def main():
         finally: own.commit(); own.close()
     if not a.export:
         jobs = {"RE/MAX": lambda d: collect_remax(d, deadline), "Century 21": lambda d: collect_c21(d, deadline),
-                "Rent-A-House": lambda d: collect_rah(d, deadline, a.refresh)}
+                "Rent-A-House": lambda d: collect_rah(d, deadline, a.refresh), "MLS Caracas": lambda d: collect_wasi(d, deadline)}
         threads = [threading.Thread(target=work, args=j) for j in jobs.items()]
         try:
             for t in threads: t.start()
