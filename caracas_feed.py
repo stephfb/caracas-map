@@ -18,9 +18,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DB, CSV_OUT, HTML_OUT = HERE/"caracas.db", HERE/"caracas_listings.csv", HERE/"caracas_listings.html"
 AGENT = "CaracasFeed"
-UA = AGENT + "/1.6 (personal property search; low rate)"
+UA = AGENT + "/1.7 (personal property search; low rate)"
 RAH, C21, RMX = "https://rentahouse.com.ve", "https://www.century21.com.ve", "https://www.remax.com.ve"
 WASI = {"MLS Caracas": "https://mlscaracas.com", "Inmuebles.com.ve": "https://inmuebles.com.ve"}  # same website system
+MCI = "https://micasa.com.ve"
 STOP, LOCK = threading.Event(), threading.RLock()
 TODAY = dt.date.today()
 
@@ -253,6 +254,34 @@ def wasi_detail(page):
     return d
 
 
+def micasa_links(xml):
+    return sorted(set(re.findall(r"<loc>\s*(https://micasa\.com\.ve/property/[^<\s]+)", xml)))
+
+def micasa_detail(page):
+    meta = {}
+    at = page.find('class="property-meta clearfix"')
+    for k, v in re.findall(r'<span class="property-meta-([\w-]+)"[^>]*>(.*?)</span>', page[at:at+20000] if at >= 0 else "", re.S):
+        meta.setdefault(k, text(v))
+    price = re.search(r'<span class="price-and-type\s*">(.*?)</span>', page, re.S)
+    status = re.search(r'<span class="status-label\s*[^"]*">(.*?)</span>', page, re.S)
+    title = re.search(r"<title>(.*?)</title>", page, re.S)
+    if not meta.get("id") or not price or not status: return None
+    crumbs = re.search(r'class="[^"]*breadcrumb[^"]*"(.*?)</(?:nav|ul|div)>', page, re.S)
+    if crumbs and "Gran Caracas" not in text(crumbs[1]): return None
+    def n(k):  # here the dot is a decimal point: "138.6 mt2"; "3+1S Hab" is 3
+        m = re.match(r"\d+(?:\.\d+)?", meta.get(k, ""))
+        return float(m[0]) or None if m else None
+    label = text(price[1]); parts = re.split(r"\s[–-]\s", text(title[1])) if title else []
+    # Photo names start with their upload time in hexadecimal; use this listing's own gallery only.
+    days, g = [], re.search(r'id="property-detail-flexslider".*?</ul>|id="property-featured-image".*?</div>', page, re.S)
+    for h in re.findall(r"micasa-crm/([0-9a-f]{8})[0-9a-f]{5}", g[0] if g else ""):
+        d = dt.date.fromtimestamp(int(h, 16))
+        if dt.date(2010, 1, 1) <= d <= TODAY: days.append(d.isoformat())
+    return meta["id"], dict(op="alquiler" if "alquiler" in text(status[1]).lower() else "venta", type=label.split(" - ")[-1].strip() if " - " in label else None,
+        zone=parts[-2] if len(parts) >= 3 else None, price=num(label.split(" - ")[0]), area=n("size"), land=n("lot-size"), beds=n("bedrooms"),
+        baths=n("bath"), parking=n("garage"), **(dict(listed=min(days), basis="photo date (estimate)") if days else {}))
+
+
 # ---------- storage ----------
 COLS = "url type op zone price area land beds baths parking listed basis lat lon".split()
 
@@ -396,6 +425,19 @@ def collect_wasi(db, deadline):
     for src, site in sites.items():
         todo = db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND checked IS NULL ORDER BY CAST(code AS INTEGER) DESC", (src,)).fetchall()
         details(db, site, src, todo, wasi_detail)
+
+
+def collect_micasa(db, deadline):
+    src = "Mi Casa Internacional"; print(src); site = Site(MCI, 3, deadline); seen, complete = set(), True
+    for url in micasa_links(site.get(MCI + "/wp-sitemap-posts-property-1.xml")):  # few enough to re-read them all each night
+        try: d = micasa_detail(site.get(url))
+        except urllib.error.HTTPError as e:
+            if e.code not in (404, 410): complete = False
+            continue
+        if d: seen.add(d[0]); save(db, src, d[0], dict(d[1], url=url)); db.commit()
+    db.execute("UPDATE listing SET checked=?, ver=2 WHERE source=?", (TODAY.isoformat(), src))
+    if complete and seen: finish_scan(db, src, seen)
+    db.commit(); print(f"  {src}: finished, {len(seen)} in Caracas"); export(db, quiet=True)
 
 
 # ---------- output ----------
@@ -562,7 +604,8 @@ def check():
             ("Century 21", C21, "/v/resultados/operacion_venta", lambda p: len(c21_page(p)[2])),
             ("Rent-A-House", RAH, "/sitemap-rentahouse.com.ve-property-details.xml", lambda p: len(rah_sitemap(p))),
             ("RE/MAX", RMX, "/inmuebles/apartamento/venta?ubi=Caracas&latitud=10.4828&longitud=-66.9465", lambda p: len(remax_page(p)[2])),
-            *((n, u, "/s/apartamento/ventas", lambda p: len(wasi_page(p, "")[1])) for n, u in WASI.items())):
+            *((n, u, "/s/apartamento/ventas", lambda p: len(wasi_page(p, "")[1])) for n, u in WASI.items()),
+            ("Mi Casa Internacional", MCI, "/wp-sitemap-posts-property-1.xml", lambda p: len(micasa_links(p)))):
         tried += 1
         try:
             n = count(Site(base, 3, None).get(base + path))
@@ -605,7 +648,7 @@ def main():
         finally: own.commit(); own.close()
     if not a.export:
         jobs = {"RE/MAX": lambda d: collect_remax(d, deadline), "Century 21": lambda d: collect_c21(d, deadline),
-                "Rent-A-House": lambda d: collect_rah(d, deadline, a.refresh), "MLS Caracas": lambda d: collect_wasi(d, deadline)}
+                "Rent-A-House": lambda d: collect_rah(d, deadline, a.refresh), "MLS Caracas": lambda d: collect_wasi(d, deadline), "Mi Casa Internacional": lambda d: collect_micasa(d, deadline)}
         threads = [threading.Thread(target=work, args=j) for j in jobs.items()]
         try:
             for t in threads: t.start()
