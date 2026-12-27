@@ -12,14 +12,15 @@ It obeys each site's robots.txt and crawl delay, identifies itself honestly, and
 stops using a site that answers 401, 403 or 429. No agent contact data is stored.
 """
 import argparse, csv, datetime as dt, html, json, os, re, sqlite3, ssl, statistics
-import sys, time, unicodedata, urllib.error, urllib.request, urllib.robotparser, webbrowser
+import sys, threading, time, traceback, unicodedata, urllib.error, urllib.request, urllib.robotparser, webbrowser
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DB, CSV_OUT, HTML_OUT = HERE/"caracas.db", HERE/"caracas_listings.csv", HERE/"caracas_listings.html"
 AGENT = "CaracasFeed"
-UA = AGENT + "/1.4 (personal property search; low rate)"
-RAH, C21 = "https://rentahouse.com.ve", "https://www.century21.com.ve"
+UA = AGENT + "/1.5 (personal property search; low rate)"
+RAH, C21, RMX = "https://rentahouse.com.ve", "https://www.century21.com.ve", "https://www.remax.com.ve"
+STOP, LOCK = threading.Event(), threading.RLock()
 TODAY = dt.date.today()
 
 
@@ -40,9 +41,8 @@ class Site:
         self.delay = max(min_delay, float(rp.crawl_delay(AGENT) or 0))
 
     def _get(self, url):
-        if self.deadline and time.time() > self.deadline:
+        if STOP.wait(max(0, self.last + self.delay - time.time())) or (self.deadline and time.time() > self.deadline):
             raise TimeUp()
-        time.sleep(max(0, self.last + self.delay - time.time()))
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "es"})
         try:
             with urllib.request.urlopen(req, timeout=60, context=self.ctx) as r:
@@ -154,11 +154,55 @@ def c21_detail(page):
     return d
 
 
+# RE/MAX shows no dates, but numbers listings in order, about 120 a day. These known
+# points (number, date) turn a listing's number into an approximate date.
+RMX_DATES = [(299452, "2025-09-22"), (312020, "2026-01-02"), (344185, "2026-09-21"), (355255, "2026-12-24")]
+
+def remax_date(code):
+    if code < 10000: return {}
+    pts = [(n, dt.date.fromisoformat(d).toordinal()) for n, d in RMX_DATES]
+    if code < pts[0][0]: return dict(listed=RMX_DATES[0][1], basis="first listed before Sept 2025 (minimum)")
+    for (a, x), (b, y) in zip(pts, pts[1:]):
+        if code <= b: break
+    day = min(round(x + (code-a)*(y-x)/(b-a)), TODAY.toordinal())
+    return dict(listed=dt.date.fromordinal(day).isoformat(), basis="listing number (estimate)")
+
+def in_caracas(lat, lon):
+    """RE/MAX results are nationwide. Leaves out La Guaira, San Antonio, Los Teques and Guarenas."""
+    try: lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError): return False
+    return (10.405 < lat < 10.56 and -67.12 < lon < -66.70) or (10.34 < lat <= 10.405 and -66.90 < lon < -66.72)
+
+def remax_page(page):
+    t = html.unescape(page)
+    m = re.search(r'"totalCount"\s*:\s*"?([\d.]+)', t)
+    total = int(m[1].replace(".", "")) if m else 0
+    items = []
+    for m in re.finditer(r'"inmuebles"\s*:\s*(?=\[)', t):
+        try: items = json.JSONDecoder().raw_decode(t, m.end())[0]
+        except ValueError: continue
+        if items: break
+    ids, rows = set(), {}
+    def n(x):
+        try: return float(x) or None
+        except (TypeError, ValueError): return None
+    for i in items:
+        code = str(i.get("codigoInmueblePublico") or i.get("id") or "")
+        if not code.isdigit() or not i.get("url"): continue
+        ids.add(code)
+        if not in_caracas(i.get("latitud"), i.get("longitud")): continue
+        rows[code] = dict(url=RMX + i["url"], op=(i.get("operacion") or "").lower(), type=i.get("tipoInmueble"),
+            zone=(i.get("urbanizacion") or "").strip() or None, price=n(i.get("precio")), area=n(i.get("areaConstruccion")),
+            land=n(i.get("areaTerreno")), beds=n(i.get("nroHabitaciones")), baths=n(i.get("nroBanios")),
+            parking=n(i.get("nroEstacionamientos")), lat=float(i["latitud"]), lon=float(i["longitud"]), **remax_date(int(code)))
+    return total, ids, rows
+
+
 # ---------- storage ----------
 COLS = "url type op zone price area land beds baths parking listed basis lat lon".split()
 
 def connect(path=DB):
-    db = sqlite3.connect(path); db.row_factory = sqlite3.Row
+    db = sqlite3.connect(path, timeout=60); db.row_factory = sqlite3.Row
     db.executescript("""
     CREATE TABLE IF NOT EXISTS listing(source TEXT, code TEXT, url TEXT, type TEXT, op TEXT, zone TEXT,
       price REAL, area REAL, land REAL, beds REAL, baths REAL, parking REAL, listed TEXT, basis TEXT,
@@ -251,7 +295,36 @@ def collect_rah(db, deadline, refresh):
     details(db, site, src, todo, rah_detail)
 
 
+def collect_remax(db, deadline):
+    src = "RE/MAX"; print(src); site = Site(RMX, 2, deadline); seen, complete = set(), True
+    for op in ("venta", "alquiler"):
+        page, got, total = 1, set(), 1
+        while len(got) < total and page <= 700:
+            total, ids, rows = remax_page(site.get(f"{RMX}/inmuebles/{op}?ubi=Caracas&page={page}"))
+            if not ids: break
+            got |= ids; seen |= set(rows)
+            for code, d in rows.items(): save(db, src, code, d)
+            db.commit()
+            if page % 25 == 0:
+                print(f"  RE/MAX {op}: {len(got)} of {total} read nationwide, {len(seen)} in Caracas so far", flush=True)
+                export(db, quiet=True); show()
+            page += 1
+        if not got or len(got) < 0.95 * total: complete = False
+    if complete: finish_scan(db, src, seen)
+    else: print("  RE/MAX: scan was partial, not marking anything as removed")
+    db.execute("UPDATE listing SET checked=?, ver=2 WHERE source=?", (TODAY.isoformat(), src)); db.commit()
+    print(f"  RE/MAX: finished, {len(seen)} in Caracas"); export(db, quiet=True)
+
+
 # ---------- output ----------
+def kind(t):
+    """One set of type names across agencies."""
+    n = norm(t)
+    for keys, name in ((("galp",), "Galpón"), (("apart",), "Apartamento"), (("casa", "townhouse", "quinta"), "Casa"), (("oficina",), "Oficina"),
+                       (("local", "comercial"), "Comercial"), (("terreno", "parcela"), "Terreno"), (("negocio", "fondo"), "Negocio"), (("anexo",), "Anexo")):
+        if any(k in n for k in keys): return name
+    return t
+
 def norm(s):
     return "".join(c for c in unicodedata.normalize("NFD", s or "") if c.isalnum()).lower()
 
@@ -267,7 +340,7 @@ def rows_for_export(db):
         end = dt.date.fromisoformat(r["removed"]) if r["removed"] else TODAY
         size = r["land"] if (r["type"] or "").lower().startswith("terreno") and r["land"] else r["area"] or r["land"]
         h = hist.get((r["source"], r["code"]), [])
-        o = dict(source=r["source"], code=r["code"], op="Sale" if r["op"] == "venta" else "Rent", type=r["type"], zone=r["zone"],
+        o = dict(source=r["source"], code=r["code"], op="Sale" if r["op"] == "venta" else "Rent", type=kind(r["type"]), zone=r["zone"],
                  price=r["price"], area=size, ppm=round(r["price"]/size, 1) if r["price"] and size else None,
                  beds=r["beds"], baths=r["baths"], parking=r["parking"],
                  days=max(0, (end-dt.date.fromisoformat(start)).days),
@@ -290,12 +363,16 @@ opened = True  # main() turns this off so the page opens once per run
 
 def show():
     global opened
-    if not opened and HTML_OUT.exists():
+    with LOCK:
+        if opened or not HTML_OUT.exists(): return
         opened = True
         print(f"  Opening the map: {HTML_OUT}\n  Reload that page now and then to see new listings.", flush=True)
         webbrowser.open(HTML_OUT.as_uri())
 
 def export(db, quiet=False):
+    with LOCK: _export(db, quiet)
+
+def _export(db, quiet):
     rows = rows_for_export(db)
     if not rows: print("Nothing collected yet."); return
     with open(CSV_OUT, "w", newline="", encoding="utf-8-sig") as f:
@@ -331,7 +408,7 @@ summary{cursor:pointer;margin-bottom:10px;font-weight:600}.ph{display:none!impor
 #map{height:58vh;min-height:300px;margin-left:-12px;margin-right:-12px;border-width:1px 0}.ph{display:grid!important}button.ph{display:block!important}
 #w{border:0;max-height:none;overflow:visible}thead{display:none}table,tbody{display:block}tr{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;border-bottom:1px solid var(--l);padding:12px 0}
 td{padding:0;border:0;white-space:normal;text-align:left!important}td::before{content:attr(data-l)" ";color:var(--m);font-size:12px}td.e{display:none}td[data-k=price]{grid-column:1/-1;order:-1;font-size:18px;font-weight:600}td[data-k=price]::before{content:"$"!important;font-size:18px;color:inherit}td[data-k=zone]{grid-column:1/-1;order:-1}td[data-k=code] a{display:inline-block;padding:6px 0}}
-</style><h1>Caracas listings</h1><p>Updated __DATE__. <b id="c"></b> Days marked ~ are estimates from photo or list dates; ≥ means the feed only knows when it first saw the listing.</p>
+</style><h1>Caracas listings</h1><p>Updated __DATE__. <b id="c"></b> Days marked ~ are estimates from photos, list dates or listing numbers; ≥ means the feed only knows when it first saw the listing.</p>
 <details id="fd" open><summary>Filters</summary><div id="f" class="f"></div></details><div class="f"><label>Color map by<select id="by"><option value="ppm">USD / m²</option><option value="days">Days on market</option><option value="price">Price</option></select></label><label class="ph">Sort list by<select id="sb"></select></label><button id="sd" class="ph">Reverse order</button><label class="k"><input type="checkbox" id="in"> Table shows only the map area</label><button id="z">Fit map to results</button></div>
 <div id="map"></div><div id="lg"></div>
 <div id="w"><table><thead><tr id="h"></tr></thead><tbody id="b"></tbody></table></div>
@@ -390,17 +467,19 @@ $("by").onchange=points;$("in").onchange=()=>{P=0;table()};$("z").onclick=fit;$(
 
 
 def check():
-    """0 if both sites answer, 1 if one does, 2 if none does."""
-    bad = 0
+    """0 if every site answers, 1 if only some do, 2 if none does."""
+    bad = tried = 0
     for name, base, path, count in (
             ("Century 21", C21, "/v/resultados/operacion_venta", lambda p: len(c21_page(p)[2])),
-            ("Rent-A-House", RAH, "/sitemap-rentahouse.com.ve-property-details.xml", lambda p: len(rah_sitemap(p)))):
+            ("Rent-A-House", RAH, "/sitemap-rentahouse.com.ve-property-details.xml", lambda p: len(rah_sitemap(p))),
+            ("RE/MAX", RMX, "/inmuebles/apartamento/venta?ubi=Caracas&latitud=10.4828&longitud=-66.9465", lambda p: len(remax_page(p)[2]))):
+        tried += 1
         try:
             n = count(Site(base, 3, None).get(base + path))
             print(f"{name}: {'OK' if n else 'answered, but no Caracas listings found'} ({n} in the test page)"); bad += not n
         except (Blocked, urllib.error.URLError, TimeoutError, ConnectionError) as e:
             print(f"{name}: NOT AVAILABLE from here ({e})"); bad += 1
-    return bad
+    return 2 if bad == tried else int(bad > 0)
 
 def backup(db, folder):
     """One copy per weekday, so a week of history can be recovered."""
@@ -425,15 +504,31 @@ def main():
     db = connect(DB)
     if a.data and not a.export: backup(db, a.data/"backup")
     deadline = time.time() + a.minutes*60 if a.minutes else None
-    try:
-        if not a.export:
-            for job in (lambda: collect_c21(db, deadline), lambda: collect_rah(db, deadline, a.refresh)):
-                try: job()
-                except Blocked as e: print("  Stopped:", e)
-                except (urllib.error.URLError, TimeoutError, ConnectionError) as e: print("  Could not reach the site:", e)
-    except TimeUp: print("Time limit reached; run again to continue.")
-    except KeyboardInterrupt: print("\nStopped; run again to continue.")
+    failed = []
+    def work(name, job):  # one thread and one database connection per site
+        own = connect(DB)
+        try: job(own)
+        except Blocked as e: print(f"  {name} stopped:", e)
+        except TimeUp: pass
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e: print(f"  {name}: could not reach the site:", e)
+        except Exception: failed.append(name); print(f"  {name} failed:"); traceback.print_exc()
+        finally: own.commit(); own.close()
+    if not a.export:
+        jobs = {"RE/MAX": lambda d: collect_remax(d, deadline), "Century 21": lambda d: collect_c21(d, deadline),
+                "Rent-A-House": lambda d: collect_rah(d, deadline, a.refresh)}
+        threads = [threading.Thread(target=work, args=j) for j in jobs.items()]
+        try:
+            for t in threads: t.start()
+            for t in threads:
+                while t.is_alive(): t.join(0.5)
+        except KeyboardInterrupt:
+            print("\nStopping..."); STOP.set()
+            for t in threads:
+                if t.ident: t.join()
+            print("Stopped; run again to continue.")
+        if deadline and time.time() > deadline: print("Time limit reached; run again to continue.")
     db.commit(); export(db); show()
+    if failed: sys.exit(1)
 
 if __name__ == "__main__":
     main()
