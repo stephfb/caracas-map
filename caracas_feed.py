@@ -11,14 +11,14 @@ Needs only Python 3.9+. Stop with Ctrl+C at any time; the next run continues.
 It obeys each site's robots.txt and crawl delay, identifies itself honestly, and
 stops using a site that answers 401, 403 or 429. No agent contact data is stored.
 """
-import argparse, csv, datetime as dt, html, json, os, re, sqlite3, ssl, statistics
+import argparse, base64, csv, datetime as dt, gzip, html, json, os, re, sqlite3, ssl, statistics
 import sys, threading, time, traceback, unicodedata, urllib.error, urllib.request, urllib.robotparser, webbrowser
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DB, CSV_OUT, HTML_OUT = HERE/"caracas.db", HERE/"caracas_listings.csv", HERE/"caracas_listings.html"
 AGENT = "CaracasFeed"
-UA = AGENT + "/1.7 (personal property search; low rate)"
+UA = AGENT + "/1.8 (personal property search; low rate)"
 RAH, C21, RMX = "https://rentahouse.com.ve", "https://www.century21.com.ve", "https://www.remax.com.ve"
 WASI = {"MLS Caracas": "https://mlscaracas.com", "Inmuebles.com.ve": "https://inmuebles.com.ve"}  # same website system
 MCI = "https://micasa.com.ve"
@@ -508,17 +508,18 @@ def _export(db, quiet):
     if not rows: print("Nothing collected yet."); return
     with open(CSV_OUT, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, rows[0].keys()); w.writeheader(); w.writerows(rows)
-    data = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    keys = list(rows[0])  # sent as a compressed table: about a tenth of the size of plain text
+    data = json.dumps(dict(k=keys, r=[[o[k] for k in keys] for o in rows]), ensure_ascii=False, separators=(",", ":"))
+    data = base64.b64encode(gzip.compress(data.encode(), 9)).decode()
     tmp = HTML_OUT.with_name(HTML_OUT.name + ".tmp")  # swap in one step, so a visitor never gets half a page
-    tmp.write_text(VIEW.replace("__DATE__", dt.datetime.now().strftime("%Y-%m-%d %H:%M")).replace("__DATA__", data), encoding="utf-8")
+    tmp.write_text(VIEW.replace("__DATE__", dt.datetime.now(dt.timezone(dt.timedelta(hours=-4))).strftime("%Y-%m-%d %H:%M")).replace("__DATA__", data), encoding="utf-8")
     os.replace(tmp, HTML_OUT)
     if not quiet:
         print(f"{sum(r['status']=='Active' for r in rows)} active listings, {sum(bool(r['price']) for r in rows)} with prices.\nOpen {HTML_OUT}")
 
 VIEW = r"""<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Caracas listings</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.css">
-<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script><style>
+<style>
 :root{--b:#fff;--t:#1c2326;--m:#5d686d;--l:#d9dfe1;--h:#f2f5f5;--a:#006a5b;color-scheme:light dark}
 @media(prefers-color-scheme:dark){:root{--b:#14191b;--t:#e6ebec;--m:#9aa6aa;--l:#313a3d;--h:#1e2527;--a:#5cc9b5}}
 *{box-sizing:border-box}body{margin:0;padding:20px;background:var(--b);color:var(--t);font:14px system-ui,sans-serif}
@@ -539,13 +540,19 @@ summary{cursor:pointer;margin-bottom:10px;font-weight:600}.ph{display:none!impor
 #map{height:58vh;min-height:300px;margin-left:-12px;margin-right:-12px;border-width:1px 0}.ph{display:grid!important}button.ph{display:block!important}
 #w{border:0;max-height:none;overflow:visible}thead{display:none}table,tbody{display:block}tr{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;border-bottom:1px solid var(--l);padding:12px 0}
 td{padding:0;border:0;white-space:normal;text-align:left!important}td::before{content:attr(data-l)" ";color:var(--m);font-size:12px}td.e{display:none}td[data-k=price]{grid-column:1/-1;order:-1;font-size:18px;font-weight:600}td[data-k=price]::before{content:"$"!important;font-size:18px;color:inherit}td[data-k=zone]{grid-column:1/-1;order:-1}td[data-k=code] a{display:inline-block;padding:6px 0}}
-</style><h1>Caracas listings</h1><p>Updated __DATE__. <b id="c"></b> Days marked ~ are estimates from photos, list dates or listing numbers; ≥ means the feed only knows when it first saw the listing.</p>
+</style><h1>Caracas listings</h1><p>Updated __DATE__. <b id="c">Loading listings…</b><noscript><b>This browser is blocking the page's script. In Brave, click the lion icon and allow scripts for this address.</b></noscript> Days marked ~ are estimates from photos, list dates or listing numbers; ≥ means the feed only knows when it first saw the listing.</p>
 <details id="fd" open><summary>Filters</summary><div id="f" class="f"></div></details><div class="f"><label>Color map by<select id="by"><option value="ppm">USD / m²</option><option value="days">Days on market</option><option value="price">Price</option></select></label><label class="ph">Sort list by<select id="sb"></select></label><button id="sd" class="ph">Reverse order</button><label class="k"><input type="checkbox" id="in"> Table shows only the map area</label><label class="k"><input type="checkbox" id="nd"> Hide possible duplicates</label><button id="z">Fit map to results</button></div>
 <div id="map"></div><div id="lg"></div>
 <div id="w"><table><thead><tr id="h"></tr></thead><tbody id="b"></tbody></table></div>
 <div id="p"><button id="prev">Previous</button><span id="pg"></span><button id="next">Next</button></div>
-<script>
-const D=__DATA__,$=i=>document.getElementById(i),C=[["days","Days on market",1],["op","Sale / rent"],["type","Type"],["zone","Zone"],["price","Price USD",1],["area","Area m²",1],["ppm","USD / m²",1],["beds","Beds",1],["baths","Baths",1],["parking","Parking",1],["change","Price change %",1],["dup","Possible duplicate",1],["source","Source"],["code","Listing"]];
+<script type="application/octet-stream" id="data">__DATA__</script>
+<script>window.onerror=m=>{document.getElementById("c").textContent="Something went wrong: "+m};window.onunhandledrejection=e=>window.onerror(e.reason&&e.reason.message||e.reason)</script>
+<script type="module">
+const $=i=>document.getElementById(i);
+const raw=Uint8Array.from(atob($("data").textContent),x=>x.charCodeAt(0));
+if(!window.DecompressionStream)throw new Error("this browser is too old; please update it.");
+const T0=await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"))).json(),D=T0.r.map(v=>Object.fromEntries(T0.k.map((k,i)=>[k,v[i]])));
+const C=[["days","Days on market",1],["op","Sale / rent"],["type","Type"],["zone","Zone"],["price","Price USD",1],["area","Area m²",1],["ppm","USD / m²",1],["beds","Beds",1],["baths","Baths",1],["parking","Parking",1],["change","Price change %",1],["dup","Possible duplicate",1],["source","Source"],["code","Listing"]];
 let S="days",A=1,P=0,map=null,ready=false,pop=null;const N=200,F={},RAMP=["#2c7bb6","#5ab4ac","#e3c04b","#ee8a3c","#c4302b"],GREY="#8b9599";
 const num=x=>x==null?"–":x.toLocaleString("en"),dayText=r=>("pl".includes(r.basis[0])?"~":r.basis[0]=="f"?"≥":"")+num(r.days),safe=u=>/^https:/.test(u)?u:"#";
 const el=(t,x)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;return e};
@@ -578,7 +585,8 @@ pop=new maplibregl.Popup({maxWidth:"300px"}).setLngLat(at).setDOMContent(box).ad
 function fit(){const p=R.filter(r=>r.lat!=null);if(!map||!p.length)return;const b=new maplibregl.LngLatBounds();p.forEach(r=>b.extend([r.lon,r.lat]));map.fitBounds(b,{padding:45,maxZoom:15,duration:500})}
 D.forEach((r,i)=>r.i=i);C.forEach(([k,l])=>$("sb").add(new Option(l,k)));if(matchMedia("(max-width:720px)").matches)$("fd").open=false;
 $("sb").onchange=()=>{S=$("sb").value;A=1;P=0;table()};$("sd").onclick=()=>{A=-A;P=0;table()};
-try{if(!window.maplibregl)throw 0;
+function noMap(){map=null;$("map").style.cssText="height:auto;min-height:0;padding:14px";$("map").textContent="The map could not load: it needs internet access and WebGL, and a content blocker can stop it. The table below still works."}
+function startMap(){try{
 map=new maplibregl.Map({container:"map",style:window.TEST_STYLE||"https://tiles.openfreemap.org/styles/liberty",center:[-66.87,10.47],zoom:11});
 map.addControl(new maplibregl.NavigationControl({showCompass:false}));map.addControl(new maplibregl.ScaleControl());
 map.on("load",()=>{map.addSource("s",{type:"geojson",data:{type:"FeatureCollection",features:[]},cluster:true,clusterRadius:42,clusterMaxZoom:22});
@@ -592,8 +600,11 @@ if(near||map.getZoom()>=18)show(f.geometry.coordinates,L.map(x=>x.properties.i))
 for(const l of ["pt","cl"]){map.on("mouseenter",l,()=>map.getCanvas().style.cursor="pointer");map.on("mouseleave",l,()=>map.getCanvas().style.cursor="")}
 ready=true;points();fit()});
 map.on("moveend",()=>{if($("in").checked){P=0;table()}});
-}catch(e){map=null;$("map").style.cssText="height:auto;min-height:0;padding:14px";$("map").textContent="The map needs an internet connection and WebGL. The table below still works."}
+}catch(e){noMap()}}
 $("by").onchange=points;$("in").onchange=()=>{P=0;table()};$("nd").onchange=()=>{P=0;draw()};$("z").onclick=fit;$("prev").onclick=()=>{P--;table()};$("next").onclick=()=>{P++;table()};draw();
+Object.defineProperties(window,{R:{get:()=>R},map:{get:()=>map}});
+const base="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl",css=el("link"),js=el("script");
+css.rel="stylesheet";css.href=base+".css";js.src=base+".js";js.onload=startMap;js.onerror=noMap;document.head.append(css,js);
 </script></html>"""
 
 
