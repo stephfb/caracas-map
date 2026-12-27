@@ -1,0 +1,7 @@
+*.db
+*.db-journal
+*.csv
+*.html
+backup/
+__pycache__/
+.DS_Store

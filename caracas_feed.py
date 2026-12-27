@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Caracas property feed: your own database of listings from agency websites.
+
+  python3 caracas_feed.py              collect, then write the map page and CSV
+  python3 caracas_feed.py --minutes 60 stop after about an hour (safe to resume)
+  python3 caracas_feed.py --export     only rebuild the viewer and CSV
+  python3 caracas_feed.py --check      test whether both sites answer from here
+  --data DIR / --web DIR               keep data and the map page elsewhere (server)
+
+Needs only Python 3.9+. Stop with Ctrl+C at any time; the next run continues.
+It obeys each site's robots.txt and crawl delay, identifies itself honestly, and
+stops using a site that answers 401, 403 or 429. No agent contact data is stored.
+"""
+import argparse, csv, datetime as dt, html, json, os, re, sqlite3, ssl, statistics
+import sys, time, unicodedata, urllib.error, urllib.request, urllib.robotparser, webbrowser
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DB, CSV_OUT, HTML_OUT = HERE/"caracas.db", HERE/"caracas_listings.csv", HERE/"caracas_listings.html"
+AGENT = "CaracasFeed"
+UA = AGENT + "/1.4 (personal property search; low rate)"
+RAH, C21 = "https://rentahouse.com.ve", "https://www.century21.com.ve"
+TODAY = dt.date.today()
+
+
+class Blocked(Exception): pass
+class TimeUp(Exception): pass
+
+
+class Site:
+    """Polite fetcher for one website."""
+    def __init__(self, base, min_delay, deadline):
+        self.base, self.deadline, self.last = base, deadline, 0.0
+        self.delay, self.robots = min_delay, None
+        cafile = "/etc/ssl/cert.pem" if os.path.exists("/etc/ssl/cert.pem") else None
+        self.ctx = ssl.create_default_context(cafile=cafile)
+        rp = urllib.robotparser.RobotFileParser()
+        rp.parse(self._get(base + "/robots.txt").splitlines())
+        self.robots = rp
+        self.delay = max(min_delay, float(rp.crawl_delay(AGENT) or 0))
+
+    def _get(self, url):
+        if self.deadline and time.time() > self.deadline:
+            raise TimeUp()
+        time.sleep(max(0, self.last + self.delay - time.time()))
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "es"})
+        try:
+            with urllib.request.urlopen(req, timeout=60, context=self.ctx) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 429):
+                raise Blocked(f"{self.base} answered {e.code}; leaving this site alone")
+            raise
+        finally:
+            self.last = time.time()
+
+    def get(self, url):
+        if not self.robots.can_fetch(AGENT, url):
+            raise Blocked(f"robots.txt does not allow {url}")
+        return self._get(url)
+
+
+# ---------- parsing ----------
+def text(s):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
+
+def num(s):
+    """'USD 1.250.000' -> 1250000, '223,5 m²' -> 223.5"""
+    m = re.search(r"\d[\d.]*(?:,\d+)?", (s or "").replace("\xa0", " "))
+    if not m: return None
+    v = float(m[0].rstrip(".").replace(".", "").replace(",", "."))
+    return v if v > 0 else None
+
+def place(lat, lon):
+    """Coordinates, only if they fall inside greater Caracas."""
+    try: lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError): return {}
+    return dict(lat=lat, lon=lon) if 10.3 < lat < 10.62 and -67.15 < lon < -66.68 else {}
+
+def rah_sitemap(xml):
+    out = {}
+    for url in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", xml):
+        m = re.search(r"/([^/]+?)_en_(venta|alquiler)_en_caracas_en_(.+)_rah-([\d-]+)\.html$", url)
+        if m:
+            out[m[4]] = dict(url=url, type=m[1].replace("-", " ").capitalize(), op=m[2],
+                             zone=m[3].replace("-", " ").title())
+    return out
+
+def rah_detail(page):
+    f = {}
+    for k, v in re.findall(r'<span class="float-left">(.*?)</span>\s*<span class="float-right"[^>]*>(.*?)</span>', page, re.S):
+        f.setdefault(text(k).rstrip(": ").lower(), text(v))
+    if "código rah" not in f:
+        return None
+    m = re.search(r'<div class="price"[^>]*>(.*?)</div>', page[page.find("DescripcionGeneral"):], re.S)
+    # Photo file names start with their upload time. The median ignores odd ones
+    # (such as an agent portrait), and dates the listing approximately.
+    days = []
+    for s in set(re.findall(r"/ven/(?:\d+x\d+/true/)?(20\d{6})\d{6}", page)):
+        try: days.append(dt.datetime.strptime(s, "%Y%m%d").date().toordinal())
+        except ValueError: pass
+    listed = dt.date.fromordinal(int(statistics.median_low(days))) if days else None
+    if listed and listed > TODAY: listed = TODAY
+    d = dict(price=num(text(m[1])) if m else None, area=num(f.get("área privada")),
+             land=num(f.get("terreno")), beds=num(f.get("dormitorios")),
+             baths=num(f.get("total baños") or f.get("baños completos")),
+             parking=num(f.get("puestos de estacionamiento")),
+             listed=listed.isoformat() if listed else None,
+             basis="photo date (estimate)" if listed else None)
+    if f.get("urbanización"): d["zone"] = f["urbanización"]
+    g = re.search(r'data-latitude="([-\d.]+)"\s+data-longitude="([-\d.]+)"', page)
+    if g: d.update(place(g[1], g[2]))
+    return d
+
+def c21_date(s):
+    """Date shown in the results list: a stand-in until the listing's own page is read."""
+    try: d = min(dt.date.fromisoformat(s), TODAY)
+    except (TypeError, ValueError): return {}
+    return dict(listed=d.isoformat(), basis="list date (estimate)")
+
+def c21_page(page):
+    m = re.search(r'"totalHits"\s*:\s*"?([\d.]+)', page)
+    total = int(m[1].replace(".", "")) if m else 0
+    ids, rows = set(), {}
+    for part in re.split(r'"urlCorrectaPropiedad"\s*:', page)[1:]:
+        def v(k):
+            q = re.search(r'"%s"\s*:\s*("(?:[^"\\]|\\.)*"|[^,\n}\]]*)' % k, part)
+            try: return json.loads(q[1].strip()) if q else None
+            except ValueError: return None
+        def n(k):
+            try: return float(v(k)) or None
+            except (TypeError, ValueError): return None
+        path = re.match(r'\s*("(?:[^"\\]|\\.)*")', part)
+        code = v("id")
+        if not path or not code: continue
+        ids.add(str(code))
+        if (v("municipio") or "").strip().lower() != "caracas": continue
+        if (v("colonia") or "").strip().lower() == "salias": continue  # San Antonio de los Altos
+        rows[str(code)] = dict(url=C21 + json.loads(path[1]), op=v("tipoOperacion"),
+            type=(v("tipoPropiedadTrans") or v("tipoPropiedad") or "").replace("-", " ").capitalize(),
+            zone=v("colonia"),
+            price=None if v("ocultarPrecioInternet") or v("moneda") != "USD" else n("precio"),
+            area=n("m2C"), land=n("m2T"), beds=n("recamaras"), baths=n("banos"),
+            parking=n("estacionamientos"),
+            **c21_date(v("fechaAlta")),
+            **({} if v("ocultarCalleInternet") else place(v("lat"), v("lon"))))
+    return total, ids, rows
+
+def c21_detail(page):
+    d, m = {}, re.search(r'"dias"\s*:\s*"?(\d+)', page)
+    if m: d = dict(listed=(TODAY-dt.timedelta(days=int(m[1]))).isoformat(), basis="reported by site")
+    z = re.search(r'"colonia2"\s*:\s*("(?:[^"\\]|\\.)*")', page)  # neighbourhood; "colonia" is the municipality
+    if z and json.loads(z[1]).strip(): d["zone"] = json.loads(z[1]).strip()
+    return d
+
+
+# ---------- storage ----------
+COLS = "url type op zone price area land beds baths parking listed basis lat lon".split()
+
+def connect(path=DB):
+    db = sqlite3.connect(path); db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS listing(source TEXT, code TEXT, url TEXT, type TEXT, op TEXT, zone TEXT,
+      price REAL, area REAL, land REAL, beds REAL, baths REAL, parking REAL, listed TEXT, basis TEXT,
+      first_seen TEXT, last_seen TEXT, removed TEXT, missed INTEGER DEFAULT 0, checked TEXT,
+      PRIMARY KEY(source, code));
+    CREATE TABLE IF NOT EXISTS price(source TEXT, code TEXT, day TEXT, price REAL, PRIMARY KEY(source, code, day));
+    """)
+    have = {x[1] for x in db.execute("PRAGMA table_info(listing)")}
+    if "ver" not in have:  # new database, or one made by version 1.0
+        db.execute("ALTER TABLE listing ADD COLUMN lat REAL"); db.execute("ALTER TABLE listing ADD COLUMN lon REAL")
+        db.execute("ALTER TABLE listing ADD COLUMN ver INTEGER DEFAULT 1")
+        db.execute("DELETE FROM listing WHERE source='Century 21' AND zone='Salias'"); db.commit()
+    return db
+
+def save(db, source, code, d, seen=True):
+    day = TODAY.isoformat()
+    old = db.execute("SELECT price FROM listing WHERE source=? AND code=?", (source, code)).fetchone()
+    if not old:
+        db.execute("INSERT INTO listing(source,code,first_seen,last_seen) VALUES(?,?,?,?)", (source, code, day, day))
+    d = {k: v for k, v in d.items() if k in COLS and v is not None}
+    if d:
+        db.execute("UPDATE listing SET %s WHERE source=? AND code=?" % ",".join(k+"=?" for k in d),
+                   (*d.values(), source, code))
+    if seen:
+        db.execute("UPDATE listing SET last_seen=?, removed=NULL, missed=0 WHERE source=? AND code=?", (day, source, code))
+    if d.get("price") and (not old or old["price"] != d["price"]):
+        db.execute("INSERT OR REPLACE INTO price VALUES(?,?,?,?)", (source, code, day, d["price"]))
+
+def finish_scan(db, source, seen):
+    """After a complete scan, a listing absent twice running counts as removed."""
+    active = [r[0] for r in db.execute("SELECT code FROM listing WHERE source=? AND removed IS NULL", (source,))]
+    if len(seen) < 0.5 * len(active):
+        print(f"  {source}: scan looks incomplete, not marking anything as removed"); return
+    for code in set(active) - set(seen):
+        db.execute("UPDATE listing SET missed=missed+1 WHERE source=? AND code=?", (source, code))
+    db.execute("UPDATE listing SET removed=? WHERE source=? AND removed IS NULL AND missed>=2", (TODAY.isoformat(), source))
+
+
+# ---------- collectors ----------
+def details(db, site, source, todo, handle):
+    if todo: print(f"  {source}: {len(todo)} detail pages, about {len(todo)*site.delay/60:.0f} min")
+    fails = 0
+    for i, r in enumerate(todo, 1):
+        try:
+            d = handle(site.get(r["url"])); fails = 0
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            d = None
+            if getattr(e, "code", None) not in (404, 410): fails += 1
+            if fails >= 5: print(f"  {source}: 5 failures in a row, stopping ({e})"); return
+        if d: save(db, source, r["code"], d, seen=False)
+        db.execute("UPDATE listing SET checked=?, ver=2 WHERE source=? AND code=?",
+                   (dt.datetime.now().isoformat(timespec="seconds"), source, r["code"]))
+        db.commit()
+        if i % 25 == 0: print(f"    {i}/{len(todo)}", flush=True)
+        if i % 50 == 0: export(db, quiet=True)
+
+def collect_c21(db, deadline):
+    src = "Century 21"; print(src); site = Site(C21, 3, deadline); seen, complete = set(), True
+    known = {r["code"]: r["basis"] for r in db.execute("SELECT code, basis FROM listing WHERE source=?", (src,))}
+    def fresh(code, d):  # never overwrite better details with the list's rougher ones
+        drop = (["zone"] if code in known else []) + (["listed", "basis"] if known.get(code) == "reported by site" else [])
+        return {k: x for k, x in d.items() if k not in drop}
+    for op in ("venta", "alquiler"):
+        page, got, total = 1, set(), 1
+        while len(got) < total and page <= 80:
+            total, ids, rows = c21_page(site.get(f"{C21}/v/resultados/operacion_{op}" + (f"/pagina_{page}" if page > 1 else "")))
+            if not ids - got: break
+            got |= ids; seen |= set(rows)
+            for code, d in rows.items(): save(db, src, code, fresh(code, d))
+            db.commit(); print(f"  {op} page {page}: {len(got)} of {total}, {len(seen)} in Caracas so far", flush=True); page += 1
+        if not got or len(got) < 0.97 * total: complete = False
+    if complete: finish_scan(db, src, seen)
+    else: print("  Century 21: scan was partial, not marking anything as removed")
+    db.commit(); export(db, quiet=True); show()
+    todo = db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND (checked IS NULL OR ver<2)", (src,)).fetchall()
+    details(db, site, src, todo, c21_detail)
+
+def collect_rah(db, deadline, refresh):
+    src = "Rent-A-House"; print(src); site = Site(RAH, 10, deadline)
+    rows = rah_sitemap(site.get(RAH + "/sitemap-rentahouse.com.ve-property-details.xml"))
+    print(f"  {len(rows)} Caracas listings in the sitemap")
+    known = {r[0] for r in db.execute("SELECT code FROM listing WHERE source=?", (src,))}
+    for code, d in rows.items(): save(db, src, code, {k: v for k, v in d.items() if k != "zone" or code not in known})
+    finish_scan(db, src, rows); db.commit(); export(db, quiet=True)
+    todo = db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND (checked IS NULL OR ver<2)", (src,)).fetchall()
+    todo.sort(key=lambda r: [r["checked"] is None] + [int(x) for x in r["code"].split("-") if x], reverse=True)
+    # Then re-check the pages looked at longest ago, to catch price changes.
+    todo += db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND ver=2 AND checked < ? ORDER BY checked LIMIT ?",
+                       (src, TODAY.isoformat(), refresh)).fetchall()
+    details(db, site, src, todo, rah_detail)
+
+
+# ---------- output ----------
+def norm(s):
+    return "".join(c for c in unicodedata.normalize("NFD", s or "") if c.isalnum()).lower()
+
+def rows_for_export(db):
+    spots = {}
+    for r in db.execute("SELECT zone, lat, lon FROM listing WHERE lat IS NOT NULL"): spots.setdefault(norm(r["zone"]), []).append((r["lat"], r["lon"]))
+    centre = {z: tuple(round(statistics.median(x), 5) for x in zip(*p)) for z, p in spots.items() if z}
+    hist = {}
+    for r in db.execute("SELECT * FROM price ORDER BY day"): hist.setdefault((r["source"], r["code"]), []).append(r["price"])
+    out, groups = [], {}
+    for r in db.execute("SELECT * FROM listing"):
+        start = r["listed"] or r["first_seen"]
+        end = dt.date.fromisoformat(r["removed"]) if r["removed"] else TODAY
+        size = r["land"] if (r["type"] or "").lower().startswith("terreno") and r["land"] else r["area"] or r["land"]
+        h = hist.get((r["source"], r["code"]), [])
+        o = dict(source=r["source"], code=r["code"], op="Sale" if r["op"] == "venta" else "Rent", type=r["type"], zone=r["zone"],
+                 price=r["price"], area=size, ppm=round(r["price"]/size, 1) if r["price"] and size else None,
+                 beds=r["beds"], baths=r["baths"], parking=r["parking"],
+                 days=max(0, (end-dt.date.fromisoformat(start)).days),
+                 basis=r["basis"] or "first seen by this feed (minimum)", first_seen=r["first_seen"],
+                 change=round(100*(h[-1]/h[0]-1), 1) if len(h) > 1 and h[0] else None,
+                 status="Removed" if r["removed"] else "Active", dup=None, url=r["url"])
+        lat, lon = (r["lat"], r["lon"]) if r["lat"] is not None else centre.get(norm(r["zone"]), (None, None))
+        o.update(lat=lat, lon=lon, position=None if lat is None else "listing" if r["lat"] is not None else "zone centre (approximate)")
+        out.append(o)
+        if o["price"] and size and not r["removed"]:
+            groups.setdefault((o["op"], o["price"], round(size), o["beds"], o["baths"]), []).append(o)
+    n = 0
+    for g in groups.values():
+        if len(g) > 1:
+            n += 1
+            for o in g: o["dup"] = n
+    return out
+
+opened = True  # main() turns this off so the page opens once per run
+
+def show():
+    global opened
+    if not opened and HTML_OUT.exists():
+        opened = True
+        print(f"  Opening the map: {HTML_OUT}\n  Reload that page now and then to see new listings.", flush=True)
+        webbrowser.open(HTML_OUT.as_uri())
+
+def export(db, quiet=False):
+    rows = rows_for_export(db)
+    if not rows: print("Nothing collected yet."); return
+    with open(CSV_OUT, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, rows[0].keys()); w.writeheader(); w.writerows(rows)
+    data = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    tmp = HTML_OUT.with_name(HTML_OUT.name + ".tmp")  # swap in one step, so a visitor never gets half a page
+    tmp.write_text(VIEW.replace("__DATE__", dt.datetime.now().strftime("%Y-%m-%d %H:%M")).replace("__DATA__", data), encoding="utf-8")
+    os.replace(tmp, HTML_OUT)
+    if not quiet:
+        print(f"{sum(r['status']=='Active' for r in rows)} active listings, {sum(bool(r['price']) for r in rows)} with prices.\nOpen {HTML_OUT}")
+
+VIEW = r"""<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Caracas listings</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.css">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script><style>
+:root{--b:#fff;--t:#1c2326;--m:#5d686d;--l:#d9dfe1;--h:#f2f5f5;--a:#006a5b;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--b:#14191b;--t:#e6ebec;--m:#9aa6aa;--l:#313a3d;--h:#1e2527;--a:#5cc9b5}}
+*{box-sizing:border-box}body{margin:0;padding:20px;background:var(--b);color:var(--t);font:14px system-ui,sans-serif}
+h1{font-size:22px;margin:0 0 4px}p{color:var(--m);margin:0 0 14px}
+.f{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px;align-items:end}.f label{font-size:12px;color:var(--m);display:grid;gap:3px}
+.f label.k{display:flex;align-items:center;gap:6px;padding:8px 0;font-size:14px;color:var(--t)}
+input,select,button{font:inherit;color:var(--t);background:var(--b);border:1px solid var(--l);border-radius:5px;padding:6px 8px}
+input[type=number]{width:105px}#w{overflow:auto;max-height:75vh;border:1px solid var(--l)}
+#map{height:62vh;min-height:380px;border:1px solid var(--l);margin-bottom:8px;background:var(--h)}
+#lg{display:flex;flex-wrap:wrap;gap:4px 16px;color:var(--m);margin-bottom:16px;font-size:13px}#lg i{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:5px}
+.maplibregl-popup-content{color:#1c2326;max-height:300px;overflow:auto;font:13px system-ui,sans-serif;padding:12px 26px 12px 14px}
+.maplibregl-popup-content div+div{border-top:1px solid #d9dfe1;margin-top:8px;padding-top:8px}.maplibregl-popup-content a{color:#006a5b}.maplibregl-popup-content b{font-size:15px}
+table{border-collapse:collapse;width:100%}th,td{padding:7px 10px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--l)}
+th{position:sticky;top:0;background:var(--h);padding:0}th button{border:0;background:none;font-weight:600;width:100%;text-align:inherit;cursor:pointer;padding:8px 10px}
+.n{text-align:right;font-variant-numeric:tabular-nums}a{color:var(--a)}#p{margin-top:12px;display:flex;gap:10px;align-items:center}
+summary{cursor:pointer;margin-bottom:10px;font-weight:600}.ph{display:none!important}
+@media(max-width:720px){body{padding:12px}input,select,button{font-size:16px;min-height:42px}.f label{flex:1 1 42%}.f input,.f select{width:100%}.f .k input{width:20px;min-height:20px}.f label.k{flex:1 1 100%}
+#map{height:58vh;min-height:300px;margin-left:-12px;margin-right:-12px;border-width:1px 0}.ph{display:grid!important}button.ph{display:block!important}
+#w{border:0;max-height:none;overflow:visible}thead{display:none}table,tbody{display:block}tr{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;border-bottom:1px solid var(--l);padding:12px 0}
+td{padding:0;border:0;white-space:normal;text-align:left!important}td::before{content:attr(data-l)" ";color:var(--m);font-size:12px}td.e{display:none}td[data-k=price]{grid-column:1/-1;order:-1;font-size:18px;font-weight:600}td[data-k=price]::before{content:"$"!important;font-size:18px;color:inherit}td[data-k=zone]{grid-column:1/-1;order:-1}td[data-k=code] a{display:inline-block;padding:6px 0}}
+</style><h1>Caracas listings</h1><p>Updated __DATE__. <b id="c"></b> Days marked ~ are estimates from photo or list dates; ≥ means the feed only knows when it first saw the listing.</p>
+<details id="fd" open><summary>Filters</summary><div id="f" class="f"></div></details><div class="f"><label>Color map by<select id="by"><option value="ppm">USD / m²</option><option value="days">Days on market</option><option value="price">Price</option></select></label><label class="ph">Sort list by<select id="sb"></select></label><button id="sd" class="ph">Reverse order</button><label class="k"><input type="checkbox" id="in"> Table shows only the map area</label><button id="z">Fit map to results</button></div>
+<div id="map"></div><div id="lg"></div>
+<div id="w"><table><thead><tr id="h"></tr></thead><tbody id="b"></tbody></table></div>
+<div id="p"><button id="prev">Previous</button><span id="pg"></span><button id="next">Next</button></div>
+<script>
+const D=__DATA__,$=i=>document.getElementById(i),C=[["days","Days on market",1],["op","Sale / rent"],["type","Type"],["zone","Zone"],["price","Price USD",1],["area","Area m²",1],["ppm","USD / m²",1],["beds","Beds",1],["baths","Baths",1],["parking","Parking",1],["change","Price change %",1],["dup","Possible duplicate",1],["source","Source"],["code","Listing"]];
+let S="days",A=1,P=0,map=null,ready=false,pop=null;const N=200,F={},RAMP=["#2c7bb6","#5ab4ac","#e3c04b","#ee8a3c","#c4302b"],GREY="#8b9599";
+const num=x=>x==null?"–":x.toLocaleString("en"),dayText=r=>("pl".includes(r.basis[0])?"~":r.basis[0]=="f"?"≥":"")+num(r.days),safe=u=>/^https:/.test(u)?u:"#";
+const el=(t,x)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;return e};
+function add(k,l,o){const e=el("label",l);let i;if(o){i=el("select");["All",...o].forEach(x=>i.add(new Option(x)))}else{i=el("input");i.type=k=="zone"?"search":"number"}i.oninput=()=>{P=0;draw()};e.append(i);$("f").append(e);F[k]=i}
+const U=k=>[...new Set(D.map(r=>r[k]).filter(Boolean))].sort();
+add("op","Sale / rent",["Sale","Rent"]);F.op.value="Sale";add("type","Type",U("type"));add("zone","Zone contains");add("pmin","Min price");add("pmax","Max price");add("amin","Min m²");add("amax","Max m²");add("dmin","Min days");add("dmax","Max days");add("beds","Min beds");add("source","Source",U("source"));add("status","Status",["Active","Removed"]);F.status.value="Active";
+C.forEach(([k,l,n])=>{const t=el("th"),b=el("button");if(n)t.className="n";b.onclick=()=>{A=S==k?-A:1;S=k;P=0;table()};t.append(b);t.k=k;t.l=l;$("h").append(t)});
+const norm=s=>(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
+let R=[];
+function draw(){const v=k=>F[k].value,lo=(k,x)=>v(k)===""||(x!=null&&x>=+v(k)),hi=(k,x)=>v(k)===""||(x!=null&&x<=+v(k)),z=norm(v("zone"));
+R=D.filter(r=>["op","type","source","status"].every(k=>v(k)=="All"||r[k]==v(k))&&norm(r.zone).includes(z)&&lo("pmin",r.price)&&hi("pmax",r.price)&&lo("amin",r.area)&&hi("amax",r.area)&&lo("dmin",r.days)&&hi("dmax",r.days)&&lo("beds",r.beds));
+points();table()}
+function table(){let T=R;if($("in").checked&&map){const b=map.getBounds();T=R.filter(r=>r.lat!=null&&b.contains([r.lon,r.lat]))}
+T=[...T].sort((a,b)=>{const x=a[S],y=b[S];if(x==null)return y==null?0:1;if(y==null)return -1;return A*(typeof x=="number"?x-y:x.localeCompare(y,"es"))});
+const M=Math.max(1,Math.ceil(T.length/N));P=Math.min(P,M-1);$("c").textContent=`${num(R.length)} listings match, ${num(R.filter(r=>r.lat!=null).length)} on the map.`;$("pg").textContent=`${num(T.length)} in table · page ${P+1} of ${M}`;$("prev").disabled=!P;$("next").disabled=P>=M-1;
+$("sb").value=S;for(const t of $("h").children){t.firstChild.textContent=t.l+(t.k==S?(A>0?" ▲":" ▼"):"");t.ariaSort=t.k==S?(A>0?"ascending":"descending"):"none"}
+$("b").replaceChildren(...T.slice(P*N,P*N+N).map(r=>{const t=el("tr");C.forEach(([k,l,n])=>{const d=t.insertCell(),x=r[k];d.className=(n?"n":"")+(x==null?" e":"");d.dataset.k=k;d.dataset.l=l;if(k=="code")d.append(link(r,x));else if(k=="days"){d.textContent=dayText(r);d.title=r.basis}else d.textContent=typeof x=="number"?num(x):x??"–"});return t}))}
+function link(r,x){const a=el("a",x);a.href=safe(r.url);a.target="_blank";a.rel="noopener";return a}
+function points(){const k=$("by").value,vals=R.filter(r=>r.lat!=null&&r[k]!=null).map(r=>r[k]).sort((a,b)=>a-b);
+const cuts=[...new Set([.2,.4,.6,.8].map(q=>vals[Math.floor(q*vals.length)]).filter(x=>x!=null&&x>vals[0]))],cols=cuts.length==4?RAMP:RAMP.slice(0,cuts.length+1);
+const colour=x=>x==null?GREY:cols[cuts.filter(c=>x>=c).length];
+const u=k=="days"?" days":"",pre=k=="days"?"":"$",items=!vals.length?[]:cols.map((c,i)=>[c,!cuts.length?"All values":i==0?`Under ${pre}${num(cuts[0])}${u}`:i==cuts.length?`${pre}${num(cuts[i-1])}${u} or more`:`${pre}${num(cuts[i-1])} to ${num(cuts[i])}${u}`]);
+$("lg").replaceChildren(...[...items,[GREY,"Not known yet"]].map(([c,l])=>{const s=el("span"),i=el("i");i.style.background=c;s.append(i,l);return s}),el("span","Faded = approximate, placed at the zone's center"));
+if(!ready)return;if(pop)pop.remove();
+map.getSource("s").setData({type:"FeatureCollection",features:R.flatMap(r=>r.lat==null?[]:[{type:"Feature",geometry:{type:"Point",coordinates:[r.lon,r.lat]},properties:{i:r.i,c:colour(r[k]),o:r.position=="listing"?.95:.45}}])})}
+function show(at,ids){if(pop)pop.remove();const box=el("section"),L=[...new Set(ids)].map(i=>D[i]).sort((a,b)=>(a.price??1e15)-(b.price??1e15));
+if(L.length>1)box.append(el("div",`${num(L.length)} listings at this point`+(L.length>50?", first 50 shown":"")));
+L.slice(0,50).forEach(r=>{const d=el("div");d.append(el("b",r.price?"$"+num(r.price)+(r.op=="Rent"?" / month":""):"Price not known yet"),el("br"),`${r.type} · ${r.zone??""}`,el("br"),[r.area&&num(r.area)+" m²",r.ppm&&"$"+num(r.ppm)+"/m²",r.beds&&r.beds+" bed",r.baths&&r.baths+" bath"].filter(Boolean).join(" · "),el("br"),dayText(r)+" days on market",r.change!=null?` · price ${r.change>0?"+":""}${r.change}%`:"",el("br"),link(r,`${r.source} ${r.code}`));if(r.position!="listing")d.append(el("br"),"Approximate location");else{const g=el("a","Open in Google Maps");g.href=`https://www.google.com/maps/search/?api=1&query=${r.lat},${r.lon}`;g.target="_blank";g.rel="noopener";d.append(" · ",g)}box.append(d)});
+pop=new maplibregl.Popup({maxWidth:"300px"}).setLngLat(at).setDOMContent(box).addTo(map)}
+function fit(){const p=R.filter(r=>r.lat!=null);if(!map||!p.length)return;const b=new maplibregl.LngLatBounds();p.forEach(r=>b.extend([r.lon,r.lat]));map.fitBounds(b,{padding:45,maxZoom:15,duration:500})}
+D.forEach((r,i)=>r.i=i);C.forEach(([k,l])=>$("sb").add(new Option(l,k)));if(matchMedia("(max-width:720px)").matches)$("fd").open=false;
+$("sb").onchange=()=>{S=$("sb").value;A=1;P=0;table()};$("sd").onclick=()=>{A=-A;P=0;table()};
+try{if(!window.maplibregl)throw 0;
+map=new maplibregl.Map({container:"map",style:window.TEST_STYLE||"https://tiles.openfreemap.org/styles/liberty",center:[-66.87,10.47],zoom:11});
+map.addControl(new maplibregl.NavigationControl({showCompass:false}));map.addControl(new maplibregl.ScaleControl());
+map.on("load",()=>{map.addSource("s",{type:"geojson",data:{type:"FeatureCollection",features:[]},cluster:true,clusterRadius:42,clusterMaxZoom:22});
+map.addLayer({id:"cl",type:"circle",source:"s",filter:["has","point_count"],paint:{"circle-color":"#34494f","circle-opacity":.88,"circle-stroke-color":"#fff","circle-stroke-width":1.5,"circle-radius":["step",["get","point_count"],14,20,18,100,23,500,29]}});
+map.addLayer({id:"pt",type:"circle",source:"s",filter:["!",["has","point_count"]],paint:{"circle-color":["get","c"],"circle-opacity":["get","o"],"circle-radius":7,"circle-stroke-color":"#fff","circle-stroke-width":1.5}});
+map.addLayer({id:"ct",type:"symbol",source:"s",filter:["has","point_count"],layout:{"text-field":["get","point_count_abbreviated"],"text-font":["Noto Sans Bold"],"text-size":12,"text-allow-overlap":true},paint:{"text-color":"#fff"}});
+map.on("click","pt",e=>show(e.features[0].geometry.coordinates,[e.features[0].properties.i]));
+map.on("click","cl",async e=>{const f=e.features[0],s=map.getSource("s"),L=await s.getClusterLeaves(f.properties.cluster_id,f.properties.point_count,0),at=L[0].geometry.coordinates;
+const near=L.every(x=>Math.hypot(x.geometry.coordinates[0]-at[0],x.geometry.coordinates[1]-at[1])<.0002);
+if(near||map.getZoom()>=18)show(f.geometry.coordinates,L.map(x=>x.properties.i));else{const b=new maplibregl.LngLatBounds();L.forEach(x=>b.extend(x.geometry.coordinates));map.fitBounds(b,{padding:70,maxZoom:18})}});
+for(const l of ["pt","cl"]){map.on("mouseenter",l,()=>map.getCanvas().style.cursor="pointer");map.on("mouseleave",l,()=>map.getCanvas().style.cursor="")}
+ready=true;points();fit()});
+map.on("moveend",()=>{if($("in").checked){P=0;table()}});
+}catch(e){map=null;$("map").style.cssText="height:auto;min-height:0;padding:14px";$("map").textContent="The map needs an internet connection and WebGL. The table below still works."}
+$("by").onchange=points;$("in").onchange=()=>{P=0;table()};$("z").onclick=fit;$("prev").onclick=()=>{P--;table()};$("next").onclick=()=>{P++;table()};draw();
+</script></html>"""
+
+
+def check():
+    """0 if both sites answer, 1 if one does, 2 if none does."""
+    bad = 0
+    for name, base, path, count in (
+            ("Century 21", C21, "/v/resultados/operacion_venta", lambda p: len(c21_page(p)[2])),
+            ("Rent-A-House", RAH, "/sitemap-rentahouse.com.ve-property-details.xml", lambda p: len(rah_sitemap(p)))):
+        try:
+            n = count(Site(base, 3, None).get(base + path))
+            print(f"{name}: {'OK' if n else 'answered, but no Caracas listings found'} ({n} in the test page)"); bad += not n
+        except (Blocked, urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            print(f"{name}: NOT AVAILABLE from here ({e})"); bad += 1
+    return bad
+
+def backup(db, folder):
+    """One copy per weekday, so a week of history can be recovered."""
+    folder.mkdir(exist_ok=True)
+    copy = sqlite3.connect(folder / f"caracas-{TODAY.isoweekday()}.db"); db.backup(copy); copy.close()
+
+def main():
+    ap = argparse.ArgumentParser(description="Collect Caracas property listings.")
+    ap.add_argument("--export", action="store_true", help="only rebuild the viewer and CSV")
+    ap.add_argument("--minutes", type=float, help="stop after this many minutes")
+    ap.add_argument("--refresh", type=int, default=500, help="known Rent-A-House pages to re-check per run")
+    ap.add_argument("--no-open", action="store_true", help="do not open the map in the browser")
+    ap.add_argument("--check", action="store_true", help="test whether both sites answer from this computer")
+    ap.add_argument("--data", type=Path, help="folder for the database and CSV")
+    ap.add_argument("--web", type=Path, help="folder for the map page, written as index.html")
+    a = ap.parse_args()
+    if a.check: sys.exit(check())
+    global opened, DB, CSV_OUT, HTML_OUT
+    if a.data: DB, CSV_OUT, HTML_OUT = a.data/DB.name, a.data/CSV_OUT.name, a.data/HTML_OUT.name
+    if a.web: HTML_OUT = a.web/"index.html"
+    opened = a.no_open or bool(a.web)
+    db = connect(DB)
+    if a.data and not a.export: backup(db, a.data/"backup")
+    deadline = time.time() + a.minutes*60 if a.minutes else None
+    try:
+        if not a.export:
+            for job in (lambda: collect_c21(db, deadline), lambda: collect_rah(db, deadline, a.refresh)):
+                try: job()
+                except Blocked as e: print("  Stopped:", e)
+                except (urllib.error.URLError, TimeoutError, ConnectionError) as e: print("  Could not reach the site:", e)
+    except TimeUp: print("Time limit reached; run again to continue.")
+    except KeyboardInterrupt: print("\nStopped; run again to continue.")
+    db.commit(); export(db); show()
+
+if __name__ == "__main__":
+    main()
