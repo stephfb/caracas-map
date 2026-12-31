@@ -18,20 +18,23 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DB, CSV_OUT, HTML_OUT = HERE/"caracas.db", HERE/"caracas_listings.csv", HERE/"caracas_listings.html"
 AGENT = "CaracasFeed"
-UA = AGENT + "/1.8 (personal property search; low rate)"
+UA = AGENT + "/2.0 (personal property search; low rate)"
 RAH, C21, RMX = "https://rentahouse.com.ve", "https://www.century21.com.ve", "https://www.remax.com.ve"
 WASI = {"MLS Caracas": "https://mlscaracas.com", "Inmuebles.com.ve": "https://inmuebles.com.ve"}  # same website system
 MCI = "https://micasa.com.ve"
 STOP, LOCK = threading.Event(), threading.RLock()
-TODAY = dt.date.today()
+CCS = dt.timezone(dt.timedelta(hours=-4))  # Caracas time
+TODAY = dt.datetime.now(CCS).date()
 
 
 class Blocked(Exception): pass
 class TimeUp(Exception): pass
+class Quota(Exception): pass
 
 
 class Site:
     """Polite fetcher for one website."""
+    count = None  # called before each page, for sites with a daily limit
     def __init__(self, base, min_delay, deadline):
         self.base, self.deadline, self.last = base, deadline, 0.0
         self.delay, self.robots = min_delay, None
@@ -59,6 +62,7 @@ class Site:
     def get(self, url):
         if not self.robots.can_fetch(AGENT, url):
             raise Blocked(f"robots.txt does not allow {url}")
+        if self.count: self.count()
         return self._get(url)
 
 
@@ -113,6 +117,26 @@ def rah_detail(page):
     g = re.search(r'data-latitude="([-\d.]+)"\s+data-longitude="([-\d.]+)"', page)
     if g: d.update(place(g[1], g[2]))
     return d
+
+def rah_cards(page):
+    """A neighbourhood page: its newest listings, up to 12, each with the main facts."""
+    out = {}
+    for part in re.split(r'<div class="card[^"]*property-list[^"]*">', page)[1:]:
+        code = re.search(r"_rah-([\d-]+)\.html", part)
+        if not code: continue
+        price = re.search(r'<div class="price"[^>]*>(.*?)</div>', part, re.S)
+        cell = lambda k: num(text((re.search(r'<td class="%s"[^>]*>(.*?)</td>' % k, part, re.S) or ["", ""])[1]))
+        d = dict(price=num(text(price[1])) if price else None, area=cell("superficie"), beds=cell("dormitorio"), baths=cell("baño"), parking=cell("puesto"))
+        age = re.search(r"(\d+)\s*(hora|d[ií]a)s?\s+en el mercado", text(part), re.I)
+        shot = re.search(r"/ven/(?:\d+x\d+/true/)?(20\d\d)(\d\d)(\d\d)\d{6}", part)
+        if age:
+            back = int(age[1]) if age[2].lower().startswith("d") else int(age[1])//24
+            d.update(listed=(TODAY-dt.timedelta(days=back)).isoformat(), basis="reported by site")
+        elif shot:
+            try: d.update(listed=min(dt.date(*map(int, shot.groups())), TODAY).isoformat(), basis="photo date (estimate)")
+            except ValueError: pass
+        out[code[1]] = d
+    return out
 
 def c21_date(s):
     """Date shown in the results list: a stand-in until the listing's own page is read."""
@@ -292,6 +316,8 @@ def connect(path=DB):
       price REAL, area REAL, land REAL, beds REAL, baths REAL, parking REAL, listed TEXT, basis TEXT,
       first_seen TEXT, last_seen TEXT, removed TEXT, missed INTEGER DEFAULT 0, checked TEXT,
       PRIMARY KEY(source, code));
+    CREATE TABLE IF NOT EXISTS quota(source TEXT, day TEXT, n INTEGER, PRIMARY KEY(source, day));
+    CREATE TABLE IF NOT EXISTS status(source TEXT PRIMARY KEY, at TEXT, message TEXT);
     CREATE TABLE IF NOT EXISTS price(source TEXT, code TEXT, day TEXT, price REAL, PRIMARY KEY(source, code, day));
     """)
     have = {x[1] for x in db.execute("PRAGMA table_info(listing)")}
@@ -299,6 +325,10 @@ def connect(path=DB):
         db.execute("ALTER TABLE listing ADD COLUMN lat REAL"); db.execute("ALTER TABLE listing ADD COLUMN lon REAL")
         db.execute("ALTER TABLE listing ADD COLUMN ver INTEGER DEFAULT 1")
         db.execute("DELETE FROM listing WHERE source='Century 21' AND zone='Salias'"); db.commit()
+    if "tries" not in have:
+        db.execute("ALTER TABLE listing ADD COLUMN tries INTEGER DEFAULT 0")
+        # Earlier versions marked a page as read even when reading it failed.
+        db.execute("UPDATE listing SET checked=NULL WHERE source='Rent-A-House' AND price IS NULL AND area IS NULL"); db.commit()
     return db
 
 def save(db, source, code, d, seen=True):
@@ -315,6 +345,13 @@ def save(db, source, code, d, seen=True):
     if d.get("price") and (not old or old["price"] != d["price"]):
         db.execute("INSERT OR REPLACE INTO price VALUES(?,?,?,?)", (source, code, day, d["price"]))
 
+PAUSE = 30  # seconds to wait after a failure, longer each time
+
+def note(db, source, message):
+    """Latest state of a source, shown on the page."""
+    db.execute("INSERT OR REPLACE INTO status VALUES(?,?,?)", (source, dt.datetime.now(CCS).strftime("%Y-%m-%d %H:%M"), message)); db.commit()
+    if message.startswith("Problem"): print(f"  {source}: {message}", flush=True)
+
 def finish_scan(db, source, seen):
     """After a complete scan, a listing absent twice running counts as removed."""
     active = [r[0] for r in db.execute("SELECT code FROM listing WHERE source=? AND removed IS NULL", (source,))]
@@ -326,22 +363,32 @@ def finish_scan(db, source, seen):
 
 
 # ---------- collectors ----------
-def details(db, site, source, todo, handle):
+def details(db, site, source, todo, handle, limit=5):
     if todo: print(f"  {source}: {len(todo)} detail pages, about {len(todo)*site.delay/60:.0f} min")
-    fails = 0
+    todo = sorted(todo, key=lambda r: r["tries"] or 0)  # pages that failed before go last, so one bad page cannot hold up the rest
+    fails = bad = 0
     for i, r in enumerate(todo, 1):
-        try:
-            d = handle(site.get(r["url"])); fails = 0
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            d = None
-            if getattr(e, "code", None) not in (404, 410): fails += 1
-            if fails >= 5: print(f"  {source}: 5 failures in a row, stopping ({e})"); return
+        d, why, gone = None, "no listing data on the page", False
+        try: d = handle(site.get(r["url"])); fails = 0
+        except (Blocked, TimeUp, Quota): raise
+        except Exception as e:
+            gone = getattr(e, "code", None) in (404, 410); why = f"{type(e).__name__}: {e}"
+            if not gone: fails += 1
+        key = (source, r["code"])
         if d: save(db, source, r["code"], d, seen=False)
-        db.execute("UPDATE listing SET checked=?, ver=2 WHERE source=? AND code=?",
-                   (dt.datetime.now().isoformat(timespec="seconds"), source, r["code"]))
+        if d or gone or (r["tries"] or 0) >= 4:
+            db.execute("UPDATE listing SET checked=?, ver=2, tries=0 WHERE source=? AND code=?", (dt.datetime.now().isoformat(timespec="seconds"), *key))
+        else:  # leave it unread so that the next run tries again
+            db.execute("UPDATE listing SET tries=COALESCE(tries,0)+1 WHERE source=? AND code=?", key)
+            bad += 1
+            if bad <= 10: print(f"  {source} {r['code']}: {why}", flush=True)
         db.commit()
-        if i % 25 == 0: print(f"    {i}/{len(todo)}", flush=True)
-        if i % 50 == 0: export(db, quiet=True)
+        if fails >= limit:
+            note(db, source, f"Problem: stopped after {limit} failures in a row ({why})"); return
+        if fails: STOP.wait(PAUSE * fails)
+        if i % 25 == 0: print(f"  {source}: {i}/{len(todo)}", flush=True)
+        if i % 50 == 0: note(db, source, f"Reading details: {i} of {len(todo)} this run"); export(db, quiet=True)
+    note(db, source, "Up to date" + (f", {bad} pages could not be read and will be retried" if bad else ""))
 
 def collect_c21(db, deadline):
     src = "Century 21"; print(src); site = Site(C21, 3, deadline); seen, complete = set(), True
@@ -364,19 +411,69 @@ def collect_c21(db, deadline):
     todo = db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND (checked IS NULL OR ver<2)", (src,)).fetchall()
     details(db, site, src, todo, c21_detail)
 
-def collect_rah(db, deadline, refresh):
-    src = "Rent-A-House"; print(src); site = Site(RAH, 10, deadline)
+def collect_rah(db, deadline, pages):
+    """Rent-A-House stops answering heavy visitors. So: a daily page limit that also holds across
+    restarts, 20 seconds between pages, and neighbourhood pages (12 listings each) before single ones."""
+    src = "Rent-A-House"; print(src); site = Site(RAH, 20, deadline); day = TODAY.isoformat()
+    used = db.execute("SELECT n FROM quota WHERE source=? AND day=?", (src, day)).fetchone()
+    left = [pages - (used[0] if used else 0)]
+    def count():
+        if left[0] <= 0: raise Quota()
+        left[0] -= 1
+        db.execute("INSERT OR REPLACE INTO quota VALUES(?,?,?)", (src, day, pages - left[0])); db.commit()
     rows = rah_sitemap(site.get(RAH + "/sitemap-rentahouse.com.ve-property-details.xml"))
-    print(f"  {len(rows)} Caracas listings in the sitemap")
+    print(f"  {src}: {len(rows)} Caracas listings, {max(left[0], 0)} pages left to read today")
     known = {r[0] for r in db.execute("SELECT code FROM listing WHERE source=?", (src,))}
     for code, d in rows.items(): save(db, src, code, {k: v for k, v in d.items() if k != "zone" or code not in known})
     finish_scan(db, src, rows); db.commit(); export(db, quiet=True)
-    todo = db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND (checked IS NULL OR ver<2)", (src,)).fetchall()
-    todo.sort(key=lambda r: [r["checked"] is None] + [int(x) for x in r["code"].split("-") if x], reverse=True)
-    # Then re-check the pages looked at longest ago, to catch price changes.
-    todo += db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND ver=2 AND checked < ? ORDER BY checked LIMIT ?",
-                       (src, TODAY.isoformat(), refresh)).fetchall()
-    details(db, site, src, todo, rah_detail)
+    site.count = count
+    order = lambda code: [int(x) for x in code.split("-") if x]
+    groups = {}
+    for code, d in rows.items(): groups.setdefault(re.sub(r"_rah-[\d-]+\.html$", ".html", d["url"]), []).append(code)
+    for g in groups: groups[g] = sorted(groups[g], key=order, reverse=True)[:12]  # the ones its page shows
+    state = lambda: {r["code"]: r for r in db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL", (src,))}
+    waiting = lambda now: [r for c, r in now.items() if c in rows and (r["checked"] is None or r["ver"] < 2)]
+    fails = 0
+    def read(url, codes):
+        """Read one neighbourhood page; False means the site has stopped answering."""
+        nonlocal fails
+        try: cards = rah_cards(site.get(url)); fails = 0
+        except (Blocked, TimeUp, Quota): raise
+        except Exception as e:
+            cards = {}
+            if getattr(e, "code", None) not in (404, 410):
+                fails += 1; print(f"  {src}: {type(e).__name__}: {e}", flush=True); STOP.wait(PAUSE)
+                return fails < 2
+        now, stamp = state(), dt.datetime.now().isoformat(timespec="seconds")
+        for code, d in cards.items():
+            old = now.get(code)
+            if not old or not d["price"]: continue
+            keep = {k: v for k, v in d.items() if k == "price" or old[k] is None or (k in ("listed", "basis") and d.get("basis") == "reported by site")}
+            save(db, src, code, keep)
+            db.execute("UPDATE listing SET checked=?, ver=2, tries=0 WHERE source=? AND code=?", (stamp, src, code))
+        for code in codes:  # expected here but missing: its own page is read instead
+            if code not in cards: db.execute("UPDATE listing SET tries=COALESCE(tries,0)+1 WHERE source=? AND code=? AND (checked IS NULL OR ver<2)", (src, code))
+        db.commit(); export(db, quiet=True)
+        return True
+    try:
+        now = state(); need = {r["code"] for r in waiting(now) if not r["tries"]}
+        gain = {g: len(need & set(codes)) for g, codes in groups.items()}
+        for g in sorted((g for g in groups if gain[g] >= 2), key=lambda g: -gain[g]):
+            if not read(g, groups[g]): break
+        if fails < 2:
+            todo = sorted(waiting(state()), key=lambda r: order(r["code"]), reverse=True)
+            details(db, site, src, todo, rah_detail, limit=2)
+            stuck = db.execute("SELECT message FROM status WHERE source=?", (src,)).fetchone()
+            if stuck and stuck[0].startswith("Problem"): return
+            now = state()  # nothing waiting any more: re-read the neighbourhoods seen longest ago, for price changes
+            age = {g: min((now[c]["checked"] or "" for c in codes if c in now), default="9") for g, codes in groups.items()}
+            for g in sorted((g for g in groups if age[g] < day), key=age.get):
+                if not read(g, groups[g]): break
+        if fails >= 2: note(db, src, f"Problem: the site stopped answering; {len(waiting(state()))} listings still waiting. It will try again next run")
+        else: note(db, src, "Up to date")
+    except Quota:
+        n = len(waiting(state()))
+        note(db, src, f"Today's limit of {pages} pages reached" + (f"; {n} listings still waiting for details" if n else "; up to date"))
 
 
 def collect_remax(db, deadline):
@@ -398,7 +495,7 @@ def collect_remax(db, deadline):
     if complete: finish_scan(db, src, seen)
     else: print("  RE/MAX: scan was partial, not marking anything as removed")
     db.execute("UPDATE listing SET checked=?, ver=2 WHERE source=?", (TODAY.isoformat(), src)); db.commit()
-    print(f"  RE/MAX: finished, {len(seen)} in Caracas"); export(db, quiet=True)
+    print(f"  RE/MAX: finished, {len(seen)} in Caracas"); note(db, src, "Up to date" if complete else "Problem: the list could only be read in part"); export(db, quiet=True)
 
 
 def collect_wasi(db, deadline):
@@ -421,7 +518,7 @@ def collect_wasi(db, deadline):
             redate(db, src, "Wasi", newest); finish_scan(db, src, seen); db.commit(); export(db, quiet=True)
             print(f"  {src}: list finished, {len(seen)} in Caracas")
         except (Blocked, urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            db.commit(); sites.pop(src, None); print(f"  {src} stopped:", e)
+            db.commit(); sites.pop(src, None); note(db, src, f"Problem: {e}")
     for src, site in sites.items():
         todo = db.execute("SELECT * FROM listing WHERE source=? AND removed IS NULL AND checked IS NULL ORDER BY CAST(code AS INTEGER) DESC", (src,)).fetchall()
         details(db, site, src, todo, wasi_detail)
@@ -437,7 +534,7 @@ def collect_micasa(db, deadline):
         if d: seen.add(d[0]); save(db, src, d[0], dict(d[1], url=url)); db.commit()
     db.execute("UPDATE listing SET checked=?, ver=2 WHERE source=?", (TODAY.isoformat(), src))
     if complete and seen: finish_scan(db, src, seen)
-    db.commit(); print(f"  {src}: finished, {len(seen)} in Caracas"); export(db, quiet=True)
+    db.commit(); print(f"  {src}: finished, {len(seen)} in Caracas"); note(db, src, "Up to date" if complete else "Problem: some pages could not be read"); export(db, quiet=True)
 
 
 # ---------- output ----------
@@ -509,10 +606,15 @@ def _export(db, quiet):
     with open(CSV_OUT, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, rows[0].keys()); w.writeheader(); w.writerows(rows)
     keys = list(rows[0])  # sent as a compressed table: about a tenth of the size of plain text
-    data = json.dumps(dict(k=keys, r=[[o[k] for k in keys] for o in rows]), ensure_ascii=False, separators=(",", ":"))
+    sources = []
+    notes = {n["source"]: n for n in db.execute("SELECT * FROM status")}
+    for name in sorted({r["source"] for r in rows} | set(notes)):
+        mine = [r for r in rows if r["source"] == name and r["status"] == "Active"]
+        sources.append([name, len(mine), sum(bool(r["price"]) for r in mine), *((notes[name]["message"], notes[name]["at"]) if name in notes else ("", ""))])
+    data = json.dumps(dict(s=sources, k=keys, r=[[o[k] for k in keys] for o in rows]), ensure_ascii=False, separators=(",", ":"))
     data = base64.b64encode(gzip.compress(data.encode(), 9)).decode()
     tmp = HTML_OUT.with_name(HTML_OUT.name + ".tmp")  # swap in one step, so a visitor never gets half a page
-    tmp.write_text(VIEW.replace("__DATE__", dt.datetime.now(dt.timezone(dt.timedelta(hours=-4))).strftime("%Y-%m-%d %H:%M")).replace("__DATA__", data), encoding="utf-8")
+    tmp.write_text(VIEW.replace("__DATE__", dt.datetime.now(CCS).strftime("%Y-%m-%d %H:%M")).replace("__DATA__", data), encoding="utf-8")
     os.replace(tmp, HTML_OUT)
     if not quiet:
         print(f"{sum(r['status']=='Active' for r in rows)} active listings, {sum(bool(r['price']) for r in rows)} with prices.\nOpen {HTML_OUT}")
@@ -535,13 +637,13 @@ input[type=number]{width:105px}#w{overflow:auto;max-height:75vh;border:1px solid
 table{border-collapse:collapse;width:100%}th,td{padding:7px 10px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--l)}
 th{position:sticky;top:0;background:var(--h);padding:0}th button{border:0;background:none;font-weight:600;width:100%;text-align:inherit;cursor:pointer;padding:8px 10px}
 .n{text-align:right;font-variant-numeric:tabular-nums}a{color:var(--a)}#p{margin-top:12px;display:flex;gap:10px;align-items:center}
-summary{cursor:pointer;margin-bottom:10px;font-weight:600}.ph{display:none!important}
+#sl{margin:0 0 14px;padding-left:20px;line-height:1.6}#sl .bad{color:#c4302b;font-weight:600}@media(prefers-color-scheme:dark){#sl .bad{color:#ff8f86}}summary{cursor:pointer;margin-bottom:10px;font-weight:600}.ph{display:none!important}
 @media(max-width:720px){body{padding:12px}input,select,button{font-size:16px;min-height:42px}.f label{flex:1 1 42%}.f input,.f select{width:100%}.f .k input{width:20px;min-height:20px}.f label.k{flex:1 1 100%}
 #map{height:58vh;min-height:300px;margin-left:-12px;margin-right:-12px;border-width:1px 0}.ph{display:grid!important}button.ph{display:block!important}
 #w{border:0;max-height:none;overflow:visible}thead{display:none}table,tbody{display:block}tr{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;border-bottom:1px solid var(--l);padding:12px 0}
 td{padding:0;border:0;white-space:normal;text-align:left!important}td::before{content:attr(data-l)" ";color:var(--m);font-size:12px}td.e{display:none}td[data-k=price]{grid-column:1/-1;order:-1;font-size:18px;font-weight:600}td[data-k=price]::before{content:"$"!important;font-size:18px;color:inherit}td[data-k=zone]{grid-column:1/-1;order:-1}td[data-k=code] a{display:inline-block;padding:6px 0}}
 </style><h1>Caracas listings</h1><p>Updated __DATE__. <b id="c">Loading listings…</b><noscript><b>This browser is blocking the page's script. In Brave, click the lion icon and allow scripts for this address.</b></noscript> Days marked ~ are estimates from photos, list dates or listing numbers; ≥ means the feed only knows when it first saw the listing.</p>
-<details id="fd" open><summary>Filters</summary><div id="f" class="f"></div></details><div class="f"><label>Color map by<select id="by"><option value="ppm">USD / m²</option><option value="days">Days on market</option><option value="price">Price</option></select></label><label class="ph">Sort list by<select id="sb"></select></label><button id="sd" class="ph">Reverse order</button><label class="k"><input type="checkbox" id="in"> Table shows only the map area</label><label class="k"><input type="checkbox" id="nd"> Hide possible duplicates</label><button id="z">Fit map to results</button></div>
+<details id="so"><summary>Sources</summary><ul id="sl"></ul></details><details id="fd" open><summary>Filters</summary><div id="f" class="f"></div></details><div class="f"><label>Color map by<select id="by"><option value="ppm">USD / m²</option><option value="days">Days on market</option><option value="price">Price</option></select></label><label class="ph">Sort list by<select id="sb"></select></label><button id="sd" class="ph">Reverse order</button><label class="k"><input type="checkbox" id="in"> Table shows only the map area</label><label class="k"><input type="checkbox" id="nd"> Hide possible duplicates</label><button id="z">Fit map to results</button></div>
 <div id="map"></div><div id="lg"></div>
 <div id="w"><table><thead><tr id="h"></tr></thead><tbody id="b"></tbody></table></div>
 <div id="p"><button id="prev">Previous</button><span id="pg"></span><button id="next">Next</button></div>
@@ -583,6 +685,8 @@ if(L.length>1)box.append(el("div",`${num(L.length)} listings at this point`+(L.l
 L.slice(0,50).forEach(r=>{const d=el("div");d.append(el("b",r.price?"$"+num(r.price)+(r.op=="Rent"?" / month":""):"Price not known yet"),el("br"),`${r.type} · ${r.zone??""}`,el("br"),[r.area&&num(r.area)+" m²",r.ppm&&"$"+num(r.ppm)+"/m²",r.beds&&r.beds+" bed",r.baths&&r.baths+" bath"].filter(Boolean).join(" · "),el("br"),dayText(r)+" days on market",r.change!=null?` · price ${r.change>0?"+":""}${r.change}%`:"",el("br"),link(r,`${r.source} ${r.code}`));if(r.position!="listing")d.append(el("br"),"Approximate location");else{const g=el("a","Open in Google Maps");g.href=`https://www.google.com/maps/search/?api=1&query=${r.lat},${r.lon}`;g.target="_blank";g.rel="noopener";d.append(" · ",g)}box.append(d)});
 pop=new maplibregl.Popup({maxWidth:"300px"}).setLngLat(at).setDOMContent(box).addTo(map)}
 function fit(){const p=R.filter(r=>r.lat!=null);if(!map||!p.length)return;const b=new maplibregl.LngLatBounds();p.forEach(r=>b.extend([r.lon,r.lat]));map.fitBounds(b,{padding:45,maxZoom:15,duration:500})}
+T0.s.forEach(([n,a,p,m,t])=>{const li=el("li",`${n}: ${num(a)} listings, ${num(p)} with prices. ${m}${t?" ("+t+")":""}`);if(m.startsWith("Problem"))li.className="bad";$("sl").append(li)});
+{const n=T0.s.filter(x=>x[3].startsWith("Problem")).length;if(n){$("so").open=true;$("so").firstElementChild.textContent=`Sources (${n} with a problem)`}}
 D.forEach((r,i)=>r.i=i);C.forEach(([k,l])=>$("sb").add(new Option(l,k)));if(matchMedia("(max-width:720px)").matches)$("fd").open=false;
 $("sb").onchange=()=>{S=$("sb").value;A=1;P=0;table()};$("sd").onclick=()=>{A=-A;P=0;table()};
 function noMap(){map=null;$("map").style.cssText="height:auto;min-height:0;padding:14px";$("map").textContent="The map could not load: it needs internet access and WebGL, and a content blocker can stop it. The table below still works."}
@@ -634,7 +738,7 @@ def main():
     ap = argparse.ArgumentParser(description="Collect Caracas property listings.")
     ap.add_argument("--export", action="store_true", help="only rebuild the viewer and CSV")
     ap.add_argument("--minutes", type=float, help="stop after this many minutes")
-    ap.add_argument("--refresh", type=int, default=500, help="known Rent-A-House pages to re-check per run")
+    ap.add_argument("--rah-pages", type=int, default=250, help="most Rent-A-House pages to read per day")
     ap.add_argument("--no-open", action="store_true", help="do not open the map in the browser")
     ap.add_argument("--check", action="store_true", help="test whether both sites answer from this computer")
     ap.add_argument("--data", type=Path, help="folder for the database and CSV")
@@ -652,14 +756,14 @@ def main():
     def work(name, job):  # one thread and one database connection per site
         own = connect(DB)
         try: job(own)
-        except Blocked as e: print(f"  {name} stopped:", e)
+        except Blocked as e: note(own, name, f"Problem: {e}")
         except TimeUp: pass
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e: print(f"  {name}: could not reach the site:", e)
-        except Exception: failed.append(name); print(f"  {name} failed:"); traceback.print_exc()
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e: note(own, name, f"Problem: could not reach the site ({e})")
+        except Exception as e: failed.append(name); traceback.print_exc(); own.rollback(); note(own, name, f"Problem: {type(e).__name__}: {e}")
         finally: own.commit(); own.close()
     if not a.export:
         jobs = {"RE/MAX": lambda d: collect_remax(d, deadline), "Century 21": lambda d: collect_c21(d, deadline),
-                "Rent-A-House": lambda d: collect_rah(d, deadline, a.refresh), "MLS Caracas": lambda d: collect_wasi(d, deadline), "Mi Casa Internacional": lambda d: collect_micasa(d, deadline)}
+                "Rent-A-House": lambda d: collect_rah(d, deadline, a.rah_pages), "MLS Caracas": lambda d: collect_wasi(d, deadline), "Mi Casa Internacional": lambda d: collect_micasa(d, deadline)}
         threads = [threading.Thread(target=work, args=j) for j in jobs.items()]
         try:
             for t in threads: t.start()
